@@ -10,8 +10,8 @@ import (
 	"runtime"
 	"runtime/pprof"
 
-	"github.com/wrouesnel/ctxstdio"
 	"github.com/wrouesnel/agent-secrets/version"
+	"github.com/wrouesnel/ctxstdio"
 	"github.com/wrouesnel/kongutil"
 
 	"github.com/chigopher/pathlib"

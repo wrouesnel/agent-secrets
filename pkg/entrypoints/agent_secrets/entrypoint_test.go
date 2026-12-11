@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wrouesnel/ctxstdio"
 	"github.com/wrouesnel/agent-secrets/pkg/entrypoints/agent_secrets"
 	"github.com/wrouesnel/agent-secrets/version"
+	"github.com/wrouesnel/ctxstdio"
 )
 
 // runEntrypoint invokes the entrypoint as though from the command line and captures its output.
