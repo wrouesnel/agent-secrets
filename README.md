@@ -1,122 +1,278 @@
 # agent-secrets
 
-An MCP server and CLI that give coding-agent sessions one interface for
-secrets, the same in every environment:
+An MCP server and CLI that gives coding agents one consistent way to find,
+use, request and store secrets, whatever machine they run on.
 
-- **discover** what's stored: a catalog of typed secrets (never values);
-- **use** a secret through a per-type recipe: env vars or private temp files
-  for one command, a git credential helper, stdin, or the raw value where
-  the environment allows it;
+Agent sessions keep asking people for credentials that are already stored,
+because nothing tells them where secrets live or how to use them. With
+agent-secrets, a session can instead:
+
+- **discover** what's stored: a catalog of typed secrets, listing metadata
+  and never values;
+- **use** a secret through a recipe for its type: environment variables or
+  private temporary files for a single command, a git credential helper,
+  stdin, or the raw value where the environment allows it;
 - **request** a missing secret from a person or a delegate agent, instead of
   asking in chat;
-- **propose storing** a new secret (such as a freshly generated token), which
-  is quarantined and reviewed before it's usable;
-- **define new types** when none fits.
+- **propose storing** a new secret, such as a freshly generated token. It is
+  quarantined and reviewed before anything can use it;
+- **define new types** when none of the built-in ones fits.
 
-Its point is behavioural: sessions stop asking for credentials that are
-already there. It is an interface, not an isolation boundary. It runs as the
-agent's user and reads what that user can read. Stronger protections
-(placeholder tokens, injecting proxies, a broker under another UID) belong to
-the backends behind it. See [docs/design.md](docs/design.md).
+## Design intent: an interface, not a security boundary
 
-## Building
+agent-secrets changes how agents behave. It does not isolate secrets from
+them.
 
-```sh
-go run mage.go binary      # ./agent-secrets
-go run mage.go test
-go run mage.go lint
+- **It runs as the agent's own user.** It reads the same stores the agent
+  could read directly, and doesn't try to stop a determined or
+  prompt-injected agent from reaching a value.
+- **Stronger protection belongs to the backends behind it.** Placeholder
+  tokens, credential-injecting proxies, hardware confirmation and brokers
+  under another UID are all candidates. The interface gives them a common
+  shape; it doesn't replace them.
+- **Some cheap measures are included anyway, to prevent accidents:**
+  - values never go on command lines;
+  - command output returned to an agent over MCP is scrubbed of secret
+    values, including common encodings of them;
+  - the git credential helper answers only for HTTPS remotes;
+  - types created at runtime can't set variables that change how programs
+    run, such as `PATH` or `LD_PRELOAD`;
+  - configuration is never read from the working directory, so a checked-out
+    repository can't redirect recipes or approvals;
+  - store requests are reviewed before they're stored.
+- **The checks between sessions are advisory.** A session cannot approve its
+  own store request, but session identity can be set from the environment.
+  The check catches mistakes and leaves an audit trail; it isn't access
+  control.
+
+Treat it like a well-labelled key cabinet, not a safe. If you need a boundary
+between an agent and a credential, put it in the backend.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    agent["Coding agent"]
+    reviewer["Reviewer<br/>(person or triage agent)"]
+    human["Person or delegate agent<br/>who can supply secrets"]
+
+    subgraph as["agent-secrets"]
+        direction TB
+        front["MCP server / CLI"]
+        broker["Broker"]
+        catalog["Catalog<br/>types, fallback, discovery rules"]
+        recipes["Recipes<br/>env, file, stdin, git-credential"]
+        channels["Channels<br/>delegate, exec"]
+        triage["Triage<br/>quarantine, verify, approve"]
+        audit[("Audit log<br/>no values")]
+    end
+
+    subgraph be["Backends"]
+        libsecret[("Secret Service<br/>GNOME Keyring, KeePassXC")]
+        future[("pass, Vault, 1Password, ...<br/>planned")]
+    end
+
+    agent -- "find, run, request, store" --> front
+    reviewer -- "triage tools" --> front
+    front --> broker
+    broker --> catalog
+    broker --> recipes
+    broker --> channels
+    broker --> triage
+    broker --> audit
+    catalog -- "labels and attributes only" --> be
+    recipes -- "value for one command" --> be
+    triage -- "quarantined value" --> be
+    channels -- "ask" --> human
 ```
 
-## Setting up
+- **Catalog.** Built from backend metadata (labels and attributes, never
+  values) and the configuration's discovery rules. It gives every secret a
+  type, a service and an id.
+- **Broker.** Resolves a reference to one entry, following type fallbacks,
+  and either runs a recipe or explains how to use the entry.
+- **Recipes.** Deliver a value to a single command and clean up afterwards.
+- **Channels.** Carry requests for missing secrets, and notices of pending
+  reviews, to whoever can act on them.
+- **Triage.** Holds proposed secrets in quarantine until a reviewer approves
+  or rejects them.
 
-1. Put `agent-secrets` on `PATH`.
-2. Write `~/.config/agent-secrets/config.yaml` (or
-   `/etc/agent-secrets/config.yaml`). Start from
-   [examples/config.yaml](examples/config.yaml). The configuration is never
-   read from the working directory, so a repository can't change how secrets
-   are used.
-3. Check what it finds: `agent-secrets check-config`, then `agent-secrets list`.
-4. Register the MCP server with your agent, for example for Claude Code:
+[docs/design.md](docs/design.md) has the full design.
+
+## Quick start
+
+1. **Build it.** This needs Go; the toolchain version it asks for is
+   downloaded automatically.
+
+   ```sh
+   go run mage.go binary      # builds into bin/ and links ./agent-secrets
+   ```
+
+2. **Put `agent-secrets` on your `PATH`.**
+3. **Write a configuration file.** Put it at
+   `~/.config/agent-secrets/config.yaml` or `/etc/agent-secrets/config.yaml`,
+   starting from [examples/config.yaml](examples/config.yaml).
+   - `$AGENT_SECRETS_CONFIG` overrides the location.
+   - Drop-in files in a `config.d/` directory next to the main file are
+     merged in.
+4. **Check what it finds.**
+
+   ```sh
+   agent-secrets check-config
+   agent-secrets list
+   ```
+
+5. **Register the MCP server with your agent.** For example, for Claude Code:
 
    ```sh
    claude mcp add --scope user agent-secrets -- agent-secrets mcp
    ```
 
-   The server's instructions tell the agent to look here before asking for a
-   credential. A session that reviews store requests runs
-   `agent-secrets mcp --role triage`, which adds the triage tools.
+   - The server's instructions tell the agent to look here before asking for
+     a credential.
+   - Only a session that reviews store requests should run
+     `agent-secrets mcp --role triage`, which adds the triage tools.
 
 ## Using it
 
+### References
+
+A secret is named by a reference:
+
+| Form | Meaning |
+|---|---|
+| `TYPE@SERVICE` | The best match of that type for a service, e.g. `github-pat@github.com` |
+| `TYPE#ID` | A specific entry, used as that type |
+| `#ID` | A specific entry, as its own type |
+| `TYPE` | The only entry of that type |
+
+### CLI
+
 ```sh
-agent-secrets list                                   # the catalog
-agent-secrets find github-pat@github.com             # resolve, and show how to use it
+# Discover
+agent-secrets list
+agent-secrets find github-pat@github.com      # resolve it and show how to use it
+
+# Use, for one command, without printing the value
 agent-secrets exec github-pat@github.com -- gh pr list
 agent-secrets exec '#s3/backups' -- rclone ls :s3:backups/
-agent-secrets exec --recipe file tls-client-cert@api.example.com -- sh -c 'curl --cert "$TLS_CERT_FILE" --key "$TLS_KEY_FILE" ...'
+agent-secrets exec --recipe file tls-client-cert@api.example.com -- \
+    sh -c 'curl --cert "$TLS_CERT_FILE" --key "$TLS_KEY_FILE" https://api.example.com/'
 git -c credential.helper= -c credential.helper='!agent-secrets git-credential' push
+
+# Request a missing secret, or propose storing a new one
 agent-secrets request --type api-token --service api.example.com --reason "deploy hook"
 agent-secrets store --type api-token --service api.example.com --reason "generated by setup" < token.txt
-agent-secrets triage list | show ID | verify ID --env VAR -- check-cmd | approve ID | reject ID --reason ...
+
+# Review (for whoever reviews store requests)
+agent-secrets triage list
+agent-secrets triage show ID
+agent-secrets triage verify ID --env API_TOKEN -- ./check-token.sh
+agent-secrets triage approve ID
+agent-secrets triage reject ID --reason "wrong account"
+
+# Types
 agent-secrets types list
+agent-secrets types define my-type.yaml --reason "..."
 ```
 
-A reference is `TYPE@SERVICE`, `TYPE#ID`, `#ID` or a bare `TYPE`.
-
-### Types and fallback
-
-Ask for the most specific type that fits. When nothing of that type is stored
-for the service, resolution walks the type's fallbacks towards more generic
-types, and finally `opaque`. For example, a `github-pat` request may be
-answered by a `git-host-credential`, then an `api-token`, then
-`username-password`, then whatever untyped item is stored for that host. A
-stored specific secret also answers requests for the generic types it can be
-projected onto: a `github-pat` serves `api-token@github.com`. Every answer
-reports the type it was issued as, the entry and the path taken. Two equally
-good matches are an error, never a guess.
-
-`agent-secrets types list` shows the built-in types. Environments add types
-in configuration, and agents create them at runtime (`define_type`), stored
-in the backend alongside the secrets.
-
-## MCP tools
+### MCP tools
 
 | Tool | Purpose |
 |---|---|
-| `list_secrets`, `find_secret`, `capabilities`, `list_types` | Discover. Never return values. |
-| `run_with_secret` | Run one command (argv, no shell) with a secret; output is scrubbed. |
-| `get_secret_value` | Raw value, only where `value_allowed` is set. |
-| `request_secret`, `request_status` | Ask for a missing secret; check on it. |
+| `list_secrets`, `find_secret`, `list_types`, `capabilities` | Discover. These never return values. |
+| `run_with_secret` | Run one command (an argv list, no shell) with a secret. Output is scrubbed. |
+| `get_secret_value` | Return the raw value, only for backends or entries with `value_allowed: true`. |
+| `request_secret`, `request_status` | Ask for a missing secret, then check whether it has arrived. |
 | `store_secret`, `define_type` | Propose a new secret or type for review. |
-| `triage_list`, `triage_verify`, `triage_approve`, `triage_reject` | Review (with `--role triage`). `triage_verify` runs a check command with the pending value and returns only the exit code. |
+| `triage_list`, `triage_verify`, `triage_approve`, `triage_reject` | Review proposals (with `--role triage` only). `triage_verify` runs a check command with the pending value and returns only its exit code. |
+
+## Types and fallback
+
+Every secret has a type, such as `github-pat`, `s3-credentials` or
+`tls-client-cert`. A type defines the secret's fields, its default recipes,
+and the more generic types it can stand in for.
+
+- **Ask for the most specific type that fits.** If nothing of that type is
+  stored for the service, resolution walks the type's fallbacks towards more
+  generic types, ending at `opaque`. For example, `github-pat` falls back to
+  `git-host-credential`, then `api-token`, then `username-password`, then any
+  untyped item stored for that host.
+- **A specific secret also answers generic requests.** It is projected onto
+  the generic type's fields: a stored `github-pat` serves
+  `api-token@github.com`.
+- **Every answer says how it was found:** the type it was issued as, the
+  entry, and the fallback path taken.
+- **Ambiguity is an error, never a guess.** Two equally good matches give an
+  error that lists both.
+- **Types come from three places:**
+  - the built-in set (`agent-secrets types list`);
+  - the environment's configuration;
+  - agents at runtime (`define_type`). These are reviewed like store requests
+    and kept in the backend alongside the secrets.
+
+  Custom type names need a domain-style prefix, such as
+  `example.com/bmc-login`.
+
+## Requesting and storing
+
+- **Requests** go out through the channels configured for them, tried in
+  order:
+  - `delegate` gives the calling agent a prepared message to pass on, for
+    example to an agent that manages secrets;
+  - `exec` runs a configured command, for example one that prompts a person
+    on their phone or in a terminal, and reads the outcome from its exit
+    code.
+- **Store requests** are never written directly:
+  1. The value is quarantined in the backend under separate attributes.
+  2. A record of the request, without the value, waits for review. It shows
+     the value's shape (length, character classes, known token prefixes), the
+     intended use, and the attributes it would be stored under.
+  3. The reviewer can run a check command against the pending value
+     (`triage verify`), then approves or rejects it.
+  4. Approval refuses to overwrite an existing secret unless told to, and
+     reads the value back before it removes the quarantined copy.
+  5. Unreviewed requests expire after a configurable TTL (7 days by default).
 
 ## Backends
 
-- `libsecret`: the freedesktop Secret Service over D-Bus (GNOME Keyring,
-  KeePassXC and others). It enumerates labels and attributes only, and holds
-  created type definitions as items.
-- `memory`: in-process, for tests.
+| Backend | Status | Notes |
+|---|---|---|
+| `libsecret` | Working | The freedesktop Secret Service over D-Bus: GNOME Keyring, KeePassXC and others. Enumerates labels and attributes only. Stores runtime type definitions as items. |
+| `memory` | Working | In-process, for tests. |
+| `exec` adapter, `pass`, Vault, 1Password, Bitwarden, cloud secret managers | Planned | |
 
-The backend interface is in [pkg/backend](pkg/backend/backend.go). `pass`,
-1Password, Vault, Bitwarden and cloud secret managers are planned, starting
-with a generic `exec` adapter.
+The backend interface is in [pkg/backend/backend.go](pkg/backend/backend.go).
 
-The self-approval check compares session identities, which a session can set
-(`AGENT_SECRETS_SESSION`). It prevents accidents and leaves an audit trail;
-it isn't a security control.
-
-## State
+## State and audit
 
 `$XDG_STATE_HOME/agent-secrets/` (by default `~/.local/state/agent-secrets/`)
-holds:
+holds the following. Files are mode 0600, and none of them contain secret
+values.
 
-- `pending/`: store and type requests awaiting review, mode 0600, with no
-  values (those wait in the backend under quarantine attributes). Each
-  record shows the reviewer the value's shape (length, character classes,
-  known token prefix), the proposed attributes and the intended use;
-- `requests/`: secret requests;
-- `audit.jsonl`: one line per action, with no values or command output.
+- `pending/`: store and type requests awaiting review. Their values wait in
+  the backend, under quarantine attributes.
+- `requests/`: requests for missing secrets.
+- `audit.jsonl`: one line per action, without values or command output.
+
+## Status
+
+This is an early prototype. It works end to end with the Secret Service
+backend on Linux. The pieces not built yet are listed under "Prototype status"
+in [docs/design.md](docs/design.md).
+
+## Development
+
+```sh
+go run mage.go test
+go run mage.go lint
+go run mage.go style       # `go run mage.go fmt` fixes formatting
+```
+
+- The tests don't touch your keyring.
+- `AGENT_SECRETS_LIVE_KEYRING=1` also runs a test against the real Secret
+  Service, using a throwaway item.
 
 ## Licence
 
-Apache-2.0.
+Apache-2.0. See [LICENSE](LICENSE).

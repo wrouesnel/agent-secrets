@@ -46,7 +46,7 @@ rather than attacks:
 - **Backend**: where values live (libsecret keyring, `pass`, 1Password,
   Vault, ...). It reads, optionally enumerates, and optionally stores.
 - **Recipe**: a way to put a secret to use: env vars for one command, a git
-  credential helper, a temp file, or the raw value.
+  credential helper, a temp file, stdin, or the raw value.
 - **Channel**: a way to reach a human or a delegate to supply a missing secret
   or review a store request.
 - **Environment**: one configuration: which types it supports, which backends
@@ -61,20 +61,27 @@ instruction is the main behavioural change the project exists for.
 
 | Tool | Input | Returns |
 |---|---|---|
-| `list_secrets` | optional `type`, `service`, `query` | Catalog entries: `id`, `type`, `service`, `description`, `backend`, available `recipes`, `notes`. Never values. Hidden entries are omitted; "ask-only" entries are listed with a note saying whom to ask. |
-| `capabilities` | none | `version: 1`, the environment's supported types with their fallback chains, backends, recipes, request channels and the store policy. |
-| `find_secret` | `type`, `service` (host or service name), optional `id` | The resolution result (below): the entry chosen, `requested_type`, `issued_type`, `fallback_path`, `backend`, and ready-to-run usage for each recipe. No value. |
-| `run_with_secret` | `type`, `service`, optional `id`, `recipe`, `argv` (array), optional `cwd`, `timeout` | Runs one command with the secret delivered by the recipe and returns exit code, stdout and stderr, with exact occurrences of the value replaced by `[secret]`. No shell. |
-| `get_secret_value` | `type`, `service`, optional `id`, `field` | The raw value, **only** if the entry or backend allows `value` delivery. Otherwise an error naming the recipes that are allowed. |
-| `request_secret` | `type`, `service`, `reason`, optional `account`, `scopes`, `proposed_id` | A request id and status (`pending`, `delegated`, `stored`, `declined`, `expired`), plus what to tell the user or which agent was asked. |
-| `store_secret` | `type`, `service`, `reason`, `fields` (values), optional `proposed_id`, `description`, `type_definition` | A pending id. The value is quarantined, not catalogued, until triage approves it (see "Store triage"). If `type` doesn't exist yet, `type_definition` is required and is reviewed with the value. |
+| `list_secrets` | optional `type`, `service`, `query` | Catalog entries: `id`, `type`, `service`, `aliases`, `description`, `backend`, field sources, `origin` and available `recipes`, plus any catalog `problems`. Never values. Hidden entries are omitted; "ask-only" entries are listed with an `ask_only` note saying whom to ask, and no recipes. |
+| `capabilities` | none | `version: 1`, the environment name, its supported types with their fallback chains, pinned types, backends with their capabilities, recipes, request channels and the store and type policies. |
+| `find_secret` | any of `type`, `service` (host or service name), `id`, `account` | The resolution result (below): the entry chosen, `requested_type`, `issued_type`, `fallback_path`, `backend`, a `note` when it fell back, the issued fields, and ready-to-run usage for each recipe. No value. |
+| `run_with_secret` | the same query as `find_secret`, plus `argv` (array), optional `recipe` (`env`, `file` or `stdin`), `env`, `stdin_field`, `cwd`, `timeout_seconds` (default 300) | Runs one command with the secret delivered by the recipe and returns `exit_code`, `stdout` and `stderr` (the last 64 KiB of each), the entry, the issued type and the variables set. Values of 4 bytes or more, and their base64 forms, are replaced by `[secret]` in the output. A run stopped by the timeout reports `timed_out`. No shell. |
+| `get_secret_value` | the same query as `find_secret`, plus optional `field` | The raw value, **only** if the entry or backend allows `value` delivery. Otherwise an error naming the recipes that are allowed. `field` is needed when the type has more than one secret field. |
+| `request_secret` | `type`, `service`, `reason`, optional `use`, `account`, `scopes`, `proposed_id` | A request record: an `r-...` id, its status and each channel's result, including what to tell the user or the message to pass on. It refuses if a secret of that type for that service exists already. |
+| `store_secret` | `type`, `service`, `reason`, `fields` (values), optional `use`, `proposed_id`, `description`, `attributes`, `type_definition` | A pending `p-...` record and the reviewer channel's result. The value is quarantined, not catalogued, until triage approves it (see "Store triage"). If `type` doesn't exist yet, `type_definition` is required and is reviewed with the value. |
 | `list_types` | optional `query` | All types known here: built-in, configured and created, with fields, fallbacks, projections and recipes. |
-| `define_type` | `name`, `description`, `fields`, `fallbacks` with projections, optional `recipes`, `reason` | The type, created or pending according to the type policy (see "Defining new types"). |
-| `request_status` | `id` | Status of a request or store, and on completion the entry id and how to use it. |
+| `define_type` | `definition` (`name`, `description`, `fields`, `fallbacks` with projections, optional `recipes`), `reason` | A `t-...` record: the type created, or pending, according to the type policy (see "Defining new types"). |
+| `request_status` | `id` (`r-...`, `p-...` or `t-...`) | Status of a request, store or type. A request shows `fulfilled`, with how to use the secret, once a matching secret exists. |
+
+A request's status is `pending`, `delegated`, `notified`, `stored`,
+`declined`, `expired` or, once the secret is there, `fulfilled`. Channels are
+tried in order; one whose result is `failed` passes the request to the next.
+If every channel fails, the request stays `pending` with each `failed` result
+recorded.
 
 Triage tools are registered only when the server is started with
-`--role triage` (for the designated reviewer): `triage_list`,
-`triage_approve(id, [final_id, attributes, overwrite])` and
+`mcp --role triage` (for the designated reviewer): `triage_list(status)`,
+`triage_approve(id, [final_id, attributes, overwrite])`,
+`triage_verify(id, env, argv, [timeout_seconds])` and
 `triage_reject(id, reason)`.
 
 ### The CLI
@@ -86,15 +93,17 @@ lookup themselves:
 
 ```
 agent-secrets exec github-pat@github.com -- gh pr list
-agent-secrets exec --recipe file tls-client-cert@api.example.com -- curl --cert "$TLS_CERT_FILE" ...
-git -c credential.helper='!agent-secrets git-credential' push
+agent-secrets exec tls-client-cert@api.example.com -- sh -c 'curl --cert "$TLS_CERT_FILE" --key "$TLS_KEY_FILE" ...'
+git -c credential.helper= -c credential.helper='!agent-secrets git-credential' push
 agent-secrets store --type api-token --service api.example.com --reason "..." < token.txt
 ```
 
-A secret reference is `TYPE@SERVICE` or `#ID`. The CLI and MCP server share
+A secret reference is `TYPE@SERVICE`, `TYPE#ID`, `#ID`, `TYPE` or `@SERVICE`.
+`exec` runs its command without a shell, so a variable the recipe sets is only
+expanded by a shell the command starts itself. The CLI and MCP server share
 one resolver and one config, so the answer is the same either way. The CLI is
 also how the human or the triage agent administers the server (`list`,
-`check-config`, `triage ...`).
+`check-config`, `types`, `triage ...`).
 
 ## Type taxonomy and fallback
 
@@ -102,52 +111,64 @@ also how the human or the triage agent administers the server (`list`,
 
 | Type | Fields (`*` = secret) | Default recipes | Falls back to (ordered) |
 |---|---|---|---|
-| `github-pat` | `token*`, `username` | env `GH_TOKEN`, `GITHUB_TOKEN`; git-credential for github.com | `git-host-credential`, `api-token` |
-| `gitlab-pat` | `token*`, `username` | env `GITLAB_TOKEN`; git-credential | `git-host-credential`, `api-token` |
-| `forgejo-token` | `token*`, `username` | env `FORGEJO_TOKEN`, `GITEA_TOKEN`; git-credential | `git-host-credential`, `api-token` |
-| `git-host-credential` | `username`, `password*` | git-credential | `username-password` |
-| `s3-credentials` | `access-key-id*`, `secret-access-key*`, `endpoint`, `region`, `bucket` | env `AWS_*`, `AWS_ENDPOINT_URL`, `RCLONE_S3_*`, `MC_HOST_<alias>` | `aws-access-key` |
+| `github-pat` | `token*`, `username` (default `x-access-token`) | env `GH_TOKEN`, `GITHUB_TOKEN` | `git-host-credential`, `api-token` |
+| `gitlab-pat` | `token*`, `username` (default `oauth2`) | env `GITLAB_TOKEN` | `git-host-credential`, `api-token` |
+| `forgejo-token` | `token*`, `username` | env `FORGEJO_TOKEN`, `GITEA_TOKEN` | `git-host-credential`, `api-token` |
+| `git-host-credential` | `username`, `password*` | env `GIT_USERNAME`, `GIT_PASSWORD` | `username-password` |
+| `s3-credentials` | `access-key-id*`, `secret-access-key*`, `endpoint`, `region`, `bucket` | env `AWS_*` (including `AWS_ENDPOINT_URL`), `S3_BUCKET`, `RCLONE_S3_*` | `aws-access-key` |
 | `aws-access-key` | `access-key-id*`, `secret-access-key*`, `session-token*`, `region` | env `AWS_*` | none |
-| `oauth-token` | `access-token*`, `refresh-token*`, `expiry` | env, header | `api-token` |
-| `oauth-client` | `client-id`, `client-secret*`, `token-url`, `scopes` | env | none |
-| `api-token` | `token*`, `header`, `scheme` | env `API_TOKEN` (renamable); `value` if allowed | none (generic root) |
-| `username-password` | `username`, `password*` | env `USERNAME`/`PASSWORD` (renamable) | none (generic root) |
-| `ssh-key` | `private-key*`, `passphrase*` | file (0600) + `SSH_KEY_FILE` | none |
-| `tls-client-cert` | `cert`, `key*`, `ca` | files + `TLS_CERT_FILE`, `TLS_KEY_FILE` | none |
-| `passphrase` | `secret*` | stdin or env | none |
-| `opaque` | any | env per field (`<ID>_<FIELD>`), file | none (the universal last resort) |
+| `oauth-token` | `access-token*`, `refresh-token*`, `expiry` | env `OAUTH_ACCESS_TOKEN` | `api-token` |
+| `oauth-client` | `client-id`, `client-secret*`, `token-url`, `scopes` | env `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` | none |
+| `api-token` | `token*`, `header`, `scheme` | env `API_TOKEN` | none (generic root) |
+| `username-password` | `username`, `password*` | env `USERNAME`, `PASSWORD` | none (generic root) |
+| `passphrase` | `secret*` | env `PASSPHRASE`; stdin | none |
+| `ssh-key` | `private-key*`, `passphrase*`, `user` | file `SSH_KEY_FILE`; env `SSH_KEY_PASSPHRASE` | none |
+| `tls-client-cert` | `cert`, `key*`, `ca` | files `TLS_CERT_FILE`, `TLS_KEY_FILE`, `TLS_CA_FILE` | none |
+| `opaque` | any | env `SECRET_<FIELD>` per field; file `SECRET_<FIELD>_FILE` | none (the universal last resort) |
+
+Every type also gets the `file` and `stdin` recipes, and `value` where it's
+allowed. Any type that projects to `git-host-credential` (the git hosts'
+tokens and `git-host-credential` itself) also gets the `git-credential`
+recipe. The caller can rename or add variables with `--env VAR=field`.
 
 Every chain implicitly ends at `opaque`, after the listed fallbacks, so the
 fallback column above shows only the typed steps. People store things however
 they store them: TLS certificates as base64 blobs, an SSH key as a single
-"password" field, a token in a note. If a request for `tls-client-cert` for a
-host finds no typed entry, but there is an untyped entry for that host, it's
-returned with `issued_type: opaque`, its stored field names, any declared
-`encoding` (`raw` or `base64`, which the `file` recipe decodes), and a note
-that the agent has to work out the shape itself. Having the value in an
-unexpected shape beats asking the human for something that's already stored.
-An environment that doesn't want this pins the type.
+"password" field, a token in a note. Keyring items that no discovery rule
+matches are listed as `opaque` entries (unless `catalog.unmatched` is
+`ignore`). If a request for `tls-client-cert` for a host finds no typed entry,
+but there is an untyped entry for that host, it's returned with
+`issued_type: opaque`, its stored field names, and a note that the agent has
+to work out the shape itself. Having the value in an unexpected shape beats
+asking the human for something that's already stored. An environment that
+doesn't want this pins the type.
 
 Field names follow git's credential protocol, Kubernetes Secret types and the
 cloud SDKs, as the prior-art survey recommends. Environments can define more
-types in config. Custom types should use a domain-style prefix
-(`example.com/deploy-key`), as Kubernetes does, to avoid clashing with future
-built-ins.
+types in config. Configured and created types must use a domain-style prefix
+(`example.com/deploy-key`), as Kubernetes does, so they can't clash with
+future built-ins.
 
 Each fallback edge carries a **projection**: how the specific type's fields
-map onto the generic type's fields. For example, `github-pat` →
-`git-host-credential` maps `token` → `password` and `username` → `username`
-(defaulting to `x-access-token`). Projections only go from specific to
-generic, so they never have to invent a secret.
+map onto the generic type's fields, or a `=literal` for a constant. For
+example, `github-pat` → `git-host-credential` maps `token` → `password` and
+`username` → `username` (defaulting to `x-access-token`), and `github-pat` →
+`api-token` sets `header` to `=Authorization` and `scheme` to `=Bearer`.
+Projections only go from specific to generic, and a secret field can't be
+filled from a literal or a non-secret field, so they never have to invent a
+secret.
 
 ### Resolution
 
 A request is `(T, S)`: type `T` for service or host `S`, optionally with an
-entry `id`.
+entry `id`, and optionally narrowed to an `account` (the entry's `username`
+or `user`).
 
-1. If `id` is given, that entry must exist, match `S`, and be of type `T` or
-   of a more specific type that projects to `T`. Otherwise it's an error.
-2. Otherwise, for each type `U` in `[T] + fallbacks(T)`, in order:
+1. If `id` is given, that entry must exist, match `S` if one is given, and be
+   of type `T` or of a more specific type that projects to `T`. Otherwise
+   it's an error.
+2. If no type is given, exactly one entry of any type must match `S`.
+3. Otherwise, for each type `U` in `[T] + fallbacks(T)`, in order:
    a. collect entries of exactly type `U` that match `S`;
    b. if there are none, collect entries of a more specific type that projects
       down to `U` and match `S` (a stored `github-pat` answers a request for
@@ -156,8 +177,9 @@ entry `id`.
       **ambiguity error** listing the candidates' ids; none: try the next `U`.
    d. after the listed fallbacks, try `opaque` entries that match `S`, under
       the same exactly-one rule.
-3. Nothing matched: return `not_found`, with the `request_secret` call that
-   would fill the gap. The server never prompts implicitly.
+4. Nothing matched: return `not_found`, with the `request_secret` call that
+   would fill the gap. If the only match is ask-only, the error carries its
+   note instead. The server never prompts implicitly.
 
 Rules:
 
@@ -167,13 +189,15 @@ Rules:
   the answer says so. Asking for `api-token` may be answered by a stored
   `github-pat`, projected down. Nothing generic is ever presented *as* a more
   specific type.
-- Types the environment doesn't list as supported are skipped. An environment
-  can **pin** a type (`fallback: false`) so requests for it never fall back.
+- Types the environment doesn't list as supported are skipped as fallback
+  steps. Created types and `opaque` are always supported. An environment can
+  **pin** a type (`types.pin`) so requests for it never fall back.
 - Every answer includes `requested_type`, `issued_type`, `entry`, `backend`
   and `fallback_path` (the list of types tried), so the agent knows exactly
   what it got. Azure's credential chains show what happens when it doesn't.
-- Service matching is exact on host or service name, with an optional
-  per-entry `aliases` list. There is no wildcard or suffix matching in v1.
+- Service matching is exact (ignoring case) on host or service name, with an
+  optional per-entry `aliases` list. There is no wildcard or suffix matching
+  in v1.
 
 ### Defining new types
 
@@ -190,39 +214,57 @@ description: Baseboard management controller login, per host
 fields:
   username: {}
   password: {secret: true}
-  ipmi-kg:  {secret: true, encoding: raw}
+  ipmi-kg:  {secret: true, optional: true}
 fallbacks:                          # existing, more generic types only
   - type: username-password
     project: {username: username, password: password}
 recipes:
-  env: {username: BMC_USER, password: BMC_PASSWORD, ipmi-kg: BMC_KG}
+  env: {BMC_USER: "{username}", BMC_PASSWORD: "{password}", BMC_KG: "{ipmi-kg}"}
 ```
+
+A field can be `secret`, `optional`, have a `default` (non-secret fields
+only), and declare an `encoding` of `raw` or `base64`; the `file` recipe
+decodes `base64`. Recipes are `env` (variable → template over the fields; a
+variable whose template names a missing field is left out), `files`
+(variable → field, written to a temp file whose path the variable holds) and
+`stdin` (a field to pipe).
 
 Validation is the same in every case:
 
 - A definition can't replace a built-in type or one from config.
+- Names other than built-ins need a domain-style prefix.
 - Fallbacks may name only types that already exist.
 - Every projection must fill all the target type's required fields from the
   new type's fields, and must map secret fields to secret fields.
+- Recipes may name only the type's own fields.
+- Env var names in recipes must be valid names (`^[A-Za-z_][A-Za-z0-9_]*$`), and names that
+  change how programs run (`PATH`, `LD_*`, `BASH_ENV`, `GIT_SSH_COMMAND` and
+  the like) are refused.
 - Fallback chains can't loop.
 - `opaque` stays the implicit last step.
 
-**Where created types live.** A backend that can hold metadata advertises
-the `types` capability and stores definitions itself, so the type travels with
-the secrets that use it. The libsecret backend stores each definition as an
-item with attributes `agent-secrets-kind type`, `agent-secrets-type <name>`,
-whose payload is the definition as JSON. That's not secret, but it's where
-the keyring keeps data, and it means a second machine with the same keyring
-gets the type too. A backend without that capability falls back to a
-`types.d/` directory under the server's state directory. On load, the types
-are layered: built-in, then config, then backend-defined. A name defined twice
-at the same layer is an error, the same as an ambiguous secret.
+**Where created types live.** A backend that can hold metadata stores
+definitions itself, so the type travels with the secrets that use it. Created
+types are written to `types.backend`, which defaults to the store backend,
+and read from every backend that can hold them. The libsecret backend stores
+each definition as an item with attributes `agent-secrets-kind type`,
+`agent-secrets-type <name>`, whose payload is the definition as JSON. That's
+not secret, but it's where the keyring keeps data, and it means a second
+machine with the same keyring gets the type too. A backend without that
+capability would fall back to a `types.d/` directory under the server's state
+directory; that isn't built yet. On load, the types are layered: built-in,
+then config, then backend-defined. A configured type that fails validation is
+a configuration error. A created type that fails, or is defined twice, is
+skipped and reported as a problem, so one bad definition can't break every
+session.
 
 **Self-describing items.** Anything stored through agent-secrets also carries
-`agent-secrets-type`, `agent-secrets-service` and, for multi-field types,
-`agent-secrets-field` attributes. Discovery recognises those without any
-config rule, so a type created on one session is usable from every other
-session straight away.
+`agent-secrets-type`, `agent-secrets-service` and `agent-secrets-id`
+attributes, plus `agent-secrets-field <field>` on each secret field's item and
+`agent-secrets-f-<field>` attributes for non-secret field values. Discovery
+recognises those without any config rule, so a type created on one session is
+usable from every other session straight away. Attributes an agent supplies
+with `store_secret` or `--attr` can't start with `agent-secrets-` or `xdg:`.
 
 **Policy.** Defining a type adds metadata and stores no secret, but it does
 change resolution: an entry of a new type that falls back to `api-token` can
@@ -234,91 +276,110 @@ So `types.create` in config is one of:
 - `deny`.
 
 A `store_secret` for a type that doesn't exist yet must include the
-definition. The two are reviewed and approved together, whatever
-`types.create` says.
+definition. The two are reviewed and approved together, under the store
+policy, unless `types.create` is `deny`, which refuses it.
 
 ## Recipes
 
 | Recipe | What happens | Where |
 |---|---|---|
-| `env` | Field values go into named env vars of one child process; names come from the type's defaults or the caller's `--env FIELD=VAR`. | CLI `exec`, `run_with_secret` |
-| `git-credential` | `agent-secrets git-credential get` answers git's credential protocol for the matched host (git-host-credential or anything projecting to it). | git `credential.helper` |
-| `file` | Each field is written to a 0600 file in a private temp dir; env vars hold the paths; the dir is removed when the child exits. | CLI `exec`, `run_with_secret` |
-| `stdin` | The value is piped to the child's stdin. | CLI `exec`, `run_with_secret` |
+| `env` | Field values go into env vars of one child process: the type's `env` templates, plus its `files` variables (written as for `file`). A type with neither gets `SECRET_<FIELD>` per field. The caller adds or renames with `--env VAR=field` or `--env VAR={template}`. | CLI `exec`, `run_with_secret` |
+| `git-credential` | `agent-secrets git-credential get` answers git's credential protocol for the requested host, as `git-host-credential` (or anything projecting to it), narrowed by the username git sends. It answers only for `protocol=https`. On no match it answers nothing, so git tries its next helper. `store` and `erase` are ignored. | git `credential.helper` |
+| `file` | Each field is written to a 0600 file in a private temp dir, under `$XDG_RUNTIME_DIR` when it's set; the type's `files` variables, or `SECRET_<FIELD>_FILE`, hold the paths; the dir is removed when the child exits. | CLI `exec`, `run_with_secret` |
+| `stdin` | One field is piped to the child's stdin: `--stdin-field`, else the type's `stdin` field, else its only secret field. | CLI `exec`, `run_with_secret` |
 | `value` | The raw value is returned. Off unless the entry or backend allows it. | `get_secret_value`, CLI `get` |
 
-**Backend-provided modes.** A backend can advertise extra recipes for some or
-all of its entries, for example `proxy` (the backend returns a placeholder
+**Backend-provided modes.** A backend could advertise extra recipes for some
+or all of its entries, for example `proxy` (the backend returns a placeholder
 plus `HTTPS_PROXY` settings and injects the real value in transit), or
 `wrapper` (run the command through an existing tool such as `op run` or a
-site script). These appear in `list_secrets` and `find_secret` like any other
-recipe, and the server passes them through without knowing how they work.
+site script). These would appear in `list_secrets` and `find_secret` like any
+other recipe, and the server would pass them through without knowing how they
+work. None is built yet.
 
 ## Backend interface
 
-Go interface (simplified):
+Go interface:
 
 ```go
 type Backend interface {
     Name() string
-    Caps() Caps // Enumerate, Store, Delete, ValueAllowed, Types, ExtraRecipes
+    Kind() string
+    Caps() Caps // Enumerate, Store, Delete, Types
 
-    // Get reads one field. ref is the backend-specific locator from the
-    // catalog entry (keyring attributes, a pass path, an op:// URI, ...).
-    Get(ctx context.Context, ref Ref) (Secret, error)
-
-    // Optional, by Caps:
-    Enumerate(ctx context.Context) ([]Item, error) // metadata only, never values
-    Types(ctx context.Context) ([]TypeDef, error)  // created types it holds (Caps.Types)
-    DefineType(ctx context.Context, t TypeDef) error
-    Store(ctx context.Context, ref Ref, label string, value Secret) error
+    // Get reads the value of the one item matching ref. ref is the
+    // backend-specific locator from the catalog entry (keyring attributes,
+    // a pass path, an op:// URI, ...).
+    Get(ctx context.Context, ref Ref) (secret.Value, error)
+    // Enumerate lists item metadata. It must never read values.
+    Enumerate(ctx context.Context) ([]Item, error)
+    // Store writes a value; without replace it fails if the item exists.
+    Store(ctx context.Context, ref Ref, label string, v secret.Value, replace bool) error
     Delete(ctx context.Context, ref Ref) error
-    Recipe(ctx context.Context, name string, e *Entry, cmd *Command) error // extra modes
+}
+
+// Optional: a backend with its own way to hold type definitions. Backends
+// that can enumerate and store hold them as items instead.
+type TypeStore interface {
+    Types(ctx context.Context) ([]types.Def, error)
+    DefineType(ctx context.Context, d types.Def) error
 }
 ```
 
-`Secret` is a byte slice wrapper that is zeroed after use and has no
-`String()` method, so it can't end up in a log by accident.
+`secret.Value` is a byte slice wrapper that is wiped after use. It prints,
+formats and marshals as `[secret]`, so it can't end up in a log by accident.
 
-Planned backends:
+Backends:
 
-- **`libsecret`** (first): the freedesktop Secret Service over D-Bus.
+- **`libsecret`** (built): the freedesktop Secret Service over D-Bus, for one
+  collection (an alias such as `default` or `login`, or a label).
   Enumeration reads only item labels and attributes, never secrets (and the
   implementation must never shell out to `secret-tool search`, which prints
   values). Items that differ only in a `field` attribute are grouped into
   one multi-field entry.
-- **`exec`**: a generic adapter that runs configured commands for get, store
-  and list, so `pass`, `gopass`, `op read`, `bw get`, `vault kv get`,
-  `aws secretsmanager get-secret-value` and similar can be added in config
-  without new code. Native backends can follow where it's worth it.
-- **`env`/`file`**: values already in the server's environment or in files
-  (CI runners, systemd credentials).
+- **`memory`** (built): an in-process store, for tests and for trying out a
+  configuration.
+- **`exec`** (planned): a generic adapter that runs configured commands for
+  get, store and list, so `pass`, `gopass`, `op read`, `bw get`,
+  `vault kv get`, `aws secretsmanager get-secret-value` and similar can be
+  added in config without new code. Native backends can follow where it's
+  worth it.
+- **`env`/`file`** (planned): values already in the server's environment or
+  in files (CI runners, systemd credentials).
 
 ### Channels (for `request_secret` and triage notifications)
 
 ```go
 type Channel interface {
     Name() string
-    // Request asks for a secret. The channel either stores it itself
-    // (Result.Stored with the backend ref), hands it back for the server to
-    // store, or delegates (Result.Delegated with a message for the agent).
-    Request(ctx context.Context, r Request) (Result, error)
+    // Send passes on a request: a missing secret, a store to review or a
+    // type to review. It never carries a value. The result's status is
+    // delegated (with To, How and Message for the calling agent), stored,
+    // notified, declined, expired or failed.
+    Send(ctx context.Context, r Request) (Result, error)
 }
 ```
 
-- **`exec`**: runs a configured command with the request's label, title,
-  body, validation regex and target attributes as arguments, and reads the
-  outcome from its exit code (for example a phone-prompt or tmux-prompt
-  script that stores the answer itself).
-- **`delegate`**: returns a ready-made handoff message and a recipient (a
-  named agent, such as a secret-manager session, or "the user") for the
-  *calling agent* to send. This keeps the server free of any specific
-  messaging system, and suits environments where a person or agent validates
-  each credential before storing it.
+- **`exec`**: runs a configured command. Its arguments are templates over
+  the request: `{id}`, `{kind}`, `{type}`, `{service}`, `{reason}`,
+  `{account}`, `{scopes}`, `{requester}`, `{label}`, `{title}`, `{body}`,
+  and `{attrs...}` as a whole argument for the target attributes as separate
+  name and value arguments. The whole request is also in
+  `$AGENT_SECRETS_REQUEST` as JSON. The outcome comes from the exit code:
+  0 done (`stored` for a secret request when the channel has `stores: true`,
+  otherwise `notified`), 3 declined, 4 expired or cancelled, anything else
+  failed. It's given 30 minutes. A typical command is a phone-prompt or
+  tmux-prompt script that stores the answer itself.
+- **`delegate`**: returns a ready-made handoff message, a recipient (`to`: a
+  named agent, such as a secret-manager session, or "the user") and how to
+  reach it (`how`) for the *calling agent* to send. This keeps the server
+  free of any specific messaging system, and suits environments where a
+  person or agent validates each credential before storing it.
 - **`elicitation`**: MCP URL-mode elicitation, where the client supports it.
-  The server serves a one-time local page and stores what's submitted there.
-  This comes later; the client capability check happens at request time, and
-  the next configured channel is used when the client lacks it.
+  The server would serve a one-time local page and store what's submitted
+  there. This comes later; the client capability check would happen at
+  request time, and the next configured channel would be used when the client
+  lacks it.
 
 The environment lists channels in order of preference, and can choose
 differently by type (for example, delegate everything except plain API
@@ -326,14 +387,17 @@ tokens).
 
 ## Configuration
 
-YAML, read from `$AGENT_SECRETS_CONFIG`, then
-`$XDG_CONFIG_HOME/agent-secrets/config.yaml`, then
-`/etc/agent-secrets/config.yaml`, plus `*.yaml` drop-ins in a sibling
-`config.d/`, merged in lexical order. Never from the working directory.
+YAML. The first file that exists of `$AGENT_SECRETS_CONFIG` (or
+`--config-file`), `$XDG_CONFIG_HOME/agent-secrets/config.yaml` (default
+`~/.config`) and `/etc/agent-secrets/config.yaml` is read, plus `*.yaml`
+drop-ins in a sibling `config.d/`, merged in lexical order: lists are
+appended, maps merged and scalars replaced. Never from the working directory.
+The only environment variables the CLI reads for itself are
+`AGENT_SECRETS_CONFIG` and `AGENT_SECRETS_SESSION`.
 
 ```yaml
 version: 1
-environment: example-host
+environment: example-workstation
 
 types:
   supported: [github-pat, gitlab-pat, forgejo-token, git-host-credential,
@@ -341,9 +405,17 @@ types:
   pin: []                          # types that must not fall back
   create: allow                    # allow | triage | deny, for runtime-created types
   define:                          # environment-specific types
-    example.com/bmc-login:
-      fields: {username: {}, password: {secret: true}, ipmi-kg: {secret: true}}
-      fallbacks: [username-password]
+    - name: example.com/bmc-login
+      description: Baseboard management controller login, per host.
+      fields:
+        username: {}
+        password: {secret: true}
+        ipmi-kg: {secret: true, optional: true}
+      fallbacks:
+        - type: username-password
+          project: {username: username, password: password}
+      recipes:
+        env: {BMC_USER: "{username}", BMC_PASSWORD: "{password}", BMC_KG: "{ipmi-kg}"}
 
 backends:
   keyring:
@@ -353,27 +425,38 @@ backends:
 
 catalog:
   # Discovery: enumerate backends and turn matching items into entries.
+  # Templates like {server} are replaced by the item's attributes. Field
+  # sources are secret (the item's value), secret:<name> (the value of the
+  # grouped item whose field attribute is name), attr:<name> or =literal.
   discover:
     - backend: keyring
       match: {service: github-pat}
       type: github-pat
       service: github.com
-      id: github
-      description: "GitHub PAT for the account in `user`; scopes repo, workflow, packages"
-      fields: {token: "@secret", username: "@attr:user"}
+      id: "github/{user}"
+      description: "GitHub PAT for {user}; scopes repo, workflow, packages"
+      fields: {token: secret, username: "attr:user"}
     - backend: keyring
       match: {protocol: https, server: "*"}  # entries written by git's libsecret helper
       type: git-host-credential
-      service: "@attr:server"
-      id: "git-@attr:server-@attr:user"
-      fields: {password: "@secret", username: "@attr:user"}
+      service: "{server}"
+      id: "git/{server}/{user}"
+      fields: {password: secret, username: "attr:user"}
     - backend: keyring
       match: {service: s3}
       group_by: [service, host, bucket]   # one entry per bucket; `field` picks the part
       type: s3-credentials
-      service: "@attr:host"
+      service: "{host}"
+      id: "s3/{bucket}"
   # Entries that discovery can't infer, declared by hand.
-  entries: []
+  entries:
+    - id: deploy/api.example.com
+      type: api-token
+      service: api.example.com
+      backend: keyring
+      fields:
+        token: {attributes: {service: deploy-token, host: api.example.com}}
+        header: {value: X-API-Key}
   # Never listed or used.
   hide:
     - {backend: keyring, match: {application: "*"}}
@@ -381,18 +464,23 @@ catalog:
   ask_only:
     - match: {service: gpg-passphrase}
       note: "Used only by the signing helper. Ask the secret manager."
+  # Items no rule matches: opaque (default) or ignore.
+  unmatched: opaque
 
 channels:
   secret-manager:
     kind: delegate
     to: secret-manager                 # agent name the calling agent should message
-  phone:
+    how: Send it to that agent with your messaging tool, then tell the user it has been requested.
+  terminal-prompt:
     kind: exec
-    command: [ask-secret, -b, "{body}", "{label}", "{title}", "{attrs...}"]
+    stores: true                       # the command stores the answer itself
+    command: [/usr/local/bin/prompt-secret, -b, "{body}", "{label}", "{title}", "{attrs...}"]
 
 request:
-  channels: [secret-manager]           # in order; first that accepts wins
-  # by_type: {api-token: [phone, secret-manager]}
+  channels: [secret-manager]           # in order; the first that doesn't fail wins
+  by_type:
+    api-token: [terminal-prompt, secret-manager]
 
 store:
   policy: triage                       # triage | deny | direct
@@ -402,9 +490,15 @@ store:
     channel: secret-manager            # who reviews; delegate or exec
 ```
 
-`agent-secrets check-config` validates the file, prints the resolved catalog
-(metadata only) and lists items that matched no rule, so gaps in the rules
-show up.
+Other top-level keys are `state_dir` (default `$XDG_STATE_HOME/agent-secrets`)
+and `identity_env` (see "Session identity"). `types.backend` names where
+created types go.
+
+`agent-secrets check-config` validates the file, prints the environment,
+policies and a count of catalog entries by origin, lists any problems (such
+as unreadable type definitions or duplicate ids) and lists items that matched
+no rule, so gaps in the rules show up. `agent-secrets list` shows the catalog
+itself (metadata only).
 
 ## Store triage flow
 
@@ -412,35 +506,43 @@ Storing is rare and high-impact, so `store_secret` (or `agent-secrets store`,
 which reads the value from stdin so it needn't pass through the model) never
 writes a catalogued entry directly when the policy is `triage`:
 
-1. **Quarantine.** The value goes into the store backend under quarantine
-   attributes (`agent-secrets pending`, `id <pending-id>`), not its final
-   ones. Metadata (requester, reason, type, service, proposed id and
-   attributes, time) goes into
-   `$XDG_STATE_HOME/agent-secrets/pending/<id>.json`, mode 0600, with no
+1. **Quarantine.** Each secret field goes into the store backend under
+   quarantine attributes (`agent-secrets-kind pending`,
+   `agent-secrets-pending <pending-id>`, `agent-secrets-field <field>`), not
+   its final ones. Metadata (requester, reason, intended use, type, service,
+   proposed id and attributes, non-secret field values, value shapes, time)
+   goes into `<state_dir>/pending/<id>.json`, mode 0600, with no secret
    values in it.
 2. **Notify.** The reviewer channel is invoked. With `delegate`, the tool
    result tells the requesting agent to send the reviewer a prepared
    message. With `exec`, a configured command is run (for example a phone
-   notification with approve and reject choices for a human reviewer).
-3. **Review.** The reviewer runs `agent-secrets triage list|show|approve|reject`
-   (or the triage MCP tools). Approving:
+   notification with approve and reject choices for a human reviewer). With
+   no reviewer channel, the result says a reviewer has to run
+   `agent-secrets triage list`.
+3. **Review.** The reviewer runs
+   `agent-secrets triage list|show|verify|approve|reject` (or the triage MCP
+   tools). Approving:
    - refuses if the reviewer is the requester (by session identity, see
      below);
-   - refuses to overwrite an existing item at the final attributes unless
-     `--overwrite` is given;
-   - moves the value to its final attributes (as proposed, or amended by the
-     reviewer), deletes the quarantined copy, and adds a catalog entry if no
-     discovery rule already covers it;
+   - refuses to overwrite an existing entry with the final id, or an existing
+     item at the final attributes, unless `--overwrite` is given;
+   - stores each secret field at its final attributes (the requester's
+     attributes, amended by the reviewer with `--id` and `--attr`, plus the
+     self-describing ones), reads it back to check, and deletes the
+     quarantined copy. The item describes itself, so discovery picks it up
+     without a config entry;
    - prints the entry id and how to use it, never the value.
    Rejecting deletes the quarantined value and records the reason.
-4. **Expiry.** Pending items older than `quarantine_ttl` are deleted on the
-   next server or CLI start (and by `agent-secrets triage gc`). Rejected and
-   expired records keep their metadata for the audit log only.
+4. **Expiry.** Pending items older than `quarantine_ttl` are expired and
+   their values deleted whenever the server or CLI opens the catalog (and by
+   `agent-secrets triage gc`). Quarantined values with no pending record are
+   deleted too. Decided records are removed once they're older than
+   `quarantine_ttl`; the audit log keeps the history.
 5. **Status.** The requester polls `request_status(id)`, or is told by the
    reviewer.
 
-Policy `deny` refuses all stores; `direct` writes straight to the final
-location (for single-user throwaway environments).
+Policy `deny` refuses all stores; `direct` approves at once and writes
+straight to the final location (for single-user throwaway environments).
 
 **Review material.** A pending record gives the reviewer what they need
 without the value:
@@ -457,30 +559,34 @@ The same details are in the reviewer's notification.
 runs a check command, for example a call to the service's API, with the
 pending value in an environment variable. It reports only the exit code and
 throws the command's output away, so the reviewer can test a credential
-against its service without copying it out of quarantine. Each check is
-recorded in the record: who ran it, when, the command and the exit code.
+against its service without copying it out of quarantine. It gives up after
+`--timeout` (default 2m). Each check is recorded in the record: who ran it,
+when, the program name, the variables set and the exit code.
 
 **Session identity.** The server records who asked: the MCP client's name,
-plus `$AGENT_SECRETS_SESSION`, or else a configurable list of variables that
-identify sessions, with `CLAUDE_CODE_SESSION_ID` by default. Approvals and
-rejections record the reviewer and the time. The self-approval check compares
-these identities. It is **advisory only**: a session can set
-`AGENT_SECRETS_SESSION` to anything and so approve its own request. That is
-in keeping with the non-goals above. The check stops accidents, and the
-record and the audit log show who did what. It is not a control.
+plus `$AGENT_SECRETS_SESSION`, or else the first set variable from
+`identity_env` and `CLAUDE_CODE_SESSION_ID`, or else the user and parent
+process id. Approvals and rejections record the reviewer and the time. The
+self-approval check compares these identities, ignoring the client name. It
+is **advisory only**: a session can set `AGENT_SECRETS_SESSION` to anything
+and so approve its own request. That is in keeping with the non-goals above.
+The check stops accidents, and the record and the audit log show who did
+what. It is not a control.
 
 ## Audit
 
 Every resolution, use, request, store and triage action is appended to
-`$XDG_STATE_HOME/agent-secrets/audit.jsonl`: time, session, tool, entry id,
-types, backend, recipe, outcome. Never values or command output.
+`<state_dir>/audit.jsonl`: time, session, action, query, entry id, types,
+backend, recipe, the program run, outcome. Never values or command output.
 
 ## Implementation
 
 - Go, one static binary (`agent-secrets`, built without CGO) with
-  subcommands: `mcp` (stdio server), `exec`, `git-credential`, `get`, `store`,
-  `list`, `find`, `check-config`, `triage`.
-- Structure follows `github.com/wrouesnel/golang-template`:
+  subcommands: `mcp` (stdio server, `--role agent|triage`), `list`, `find`,
+  `exec`, `get`, `git-credential`, `request`, `status`, `store`,
+  `types list|define`, `triage list|show|approve|verify|reject|gc` and
+  `check-config`.
+- Structure follows golang-template:
   - `cmd/agent-secrets/main.go` is a stub that calls
     `pkg/entrypoints/agent_secrets.Entrypoint(ctx, args)`.
   - The CLI is built with kong (via kongutil), logging with zap and logutil,
@@ -488,19 +594,22 @@ types, backend, recipe, outcome. Never values or command output.
   - The build imports `magebuild` (`go run mage.go binary|test|lint|style`).
   - One deviation from the template: it loads its config from the working
     directory by default, but this server must not, so the default comes
-    from the XDG and `/etc` search path above.
+    from the XDG and `/etc` search path above. Kong's automatic environment
+    variables for flags are turned off for the same reason.
   - Logs always go to stderr, because stdout carries the MCP stdio protocol.
 - Libraries: the official MCP Go SDK (`github.com/modelcontextprotocol/go-sdk`)
   and `github.com/godbus/dbus/v5` (pure Go) for the Secret Service.
 - Packages: `pkg/types` (taxonomy, projections), `pkg/catalog` (discovery
-  rules, resolution), `pkg/backend` (interface + `libsecret`, `exec`),
-  `pkg/recipe`, `pkg/channel`, `pkg/triage`, `pkg/audit`, `pkg/mcpserver`.
+  rules, resolution), `pkg/backend` (interface, `libsecret`, `memory`),
+  `pkg/recipe`, `pkg/channel`, `pkg/triage`, `pkg/broker` (the shared logic
+  behind the CLI and the MCP server), `pkg/identity`, `pkg/audit`,
+  `pkg/mcpserver`.
 - Licence: Apache-2.0.
 - Prototype scope: config loading, built-in types and resolution, the
-  libsecret backend (enumerate + get + store), `env`/`file`/`git-credential`/
-  `value` recipes, the `exec` and `delegate` channels, triage, and the MCP
-  tools above. `elicitation`, the generic `exec` backend and other backends
-  follow.
+  libsecret backend (enumerate + get + store), the `env`/`file`/`stdin`/
+  `git-credential`/`value` recipes, the `exec` and `delegate` channels,
+  triage, and the MCP tools above. `elicitation`, the generic `exec` backend
+  and other backends follow.
 
 ## Decisions
 
@@ -516,20 +625,27 @@ types, backend, recipe, outcome. Never values or command output.
 ## Prototype status
 
 Built and tested:
-- the catalog, with discovery rules, self-describing items, ask-only and
-  hidden items;
+- the catalog, with discovery rules, hand-declared entries, self-describing
+  items, ask-only and hidden items, and unmatched items as `opaque`;
 - types, with fallback and projection, configured types, and types created
   at runtime and stored in the backend;
-- the libsecret backend;
+- the libsecret and memory backends;
 - the env, file, stdin, git-credential and value recipes;
 - the delegate and exec channels;
-- store triage, with quarantine, no self-approval, no overwrite without
-  `--overwrite`, and expiry;
+- store triage, with quarantine, review material, verify, no self-approval,
+  no overwrite without `--overwrite`, and expiry;
 - the audit log, every MCP tool, and the CLI.
 
 Not built yet:
 - URL-mode elicitation;
-- the generic `exec` backend and other backends;
+- a channel that hands a supplied value back for the server to store (exec
+  channels store it themselves; delegate channels have someone else store
+  it);
+- input validation in channels, such as a regex the supplied value must
+  match;
+- the generic `exec` backend, the `env`/`file` backends and other backends;
 - a `types.d/` home for created types when no backend can hold them;
-- backend-provided recipe modes.
-
+- backend-provided recipe modes;
+- recipes beyond the built-in types' env, file and stdin defaults, such as an
+  `MC_HOST_<alias>` variable for `s3-credentials` or an HTTP header recipe
+  for `oauth-token` and `api-token`.
