@@ -67,7 +67,9 @@ instruction is the main behavioural change the project exists for.
 | `run_with_secret` | `type`, `service`, optional `id`, `recipe`, `argv` (array), optional `cwd`, `timeout` | Runs one command with the secret delivered by the recipe and returns exit code, stdout and stderr, with exact occurrences of the value replaced by `[secret]`. No shell. |
 | `get_secret_value` | `type`, `service`, optional `id`, `field` | The raw value, **only** if the entry or backend allows `value` delivery. Otherwise an error naming the recipes that are allowed. |
 | `request_secret` | `type`, `service`, `reason`, optional `account`, `scopes`, `proposed_id` | A request id and status (`pending`, `delegated`, `stored`, `declined`, `expired`), plus what to tell the user or which agent was asked. |
-| `store_secret` | `type`, `service`, `reason`, `fields` (values), optional `proposed_id`, `description` | A pending id. The value is quarantined, not catalogued, until triage approves it (see "Store triage"). |
+| `store_secret` | `type`, `service`, `reason`, `fields` (values), optional `proposed_id`, `description`, `type_definition` | A pending id. The value is quarantined, not catalogued, until triage approves it (see "Store triage"). If `type` doesn't exist yet, `type_definition` is required and is reviewed with the value. |
+| `list_types` | optional `query` | All types known here: built-in, configured and created, with fields, fallbacks, projections and recipes. |
+| `define_type` | `name`, `description`, `fields`, `fallbacks` with projections, optional `recipes`, `reason` | The type, created or pending according to the type policy (see "Defining new types"). |
 | `request_status` | `id` | Status of a request or store, and on completion the entry id and how to use it. |
 
 Triage tools are registered only when the server is started with
@@ -173,6 +175,68 @@ Rules:
 - Service matching is exact on host or service name, with an optional
   per-entry `aliases` list. There is no wildcard or suffix matching in v1.
 
+### Defining new types
+
+The built-in list will never cover everything people store, and most backends
+can hold arbitrary structure (keyring attributes, 1Password item templates,
+Vault KV paths). So types can be created at runtime, not only in config.
+
+A type definition has the same shape whether it's built in, configured or
+created:
+
+```yaml
+name: example.com/bmc-login        # custom types need a domain-style prefix
+description: Baseboard management controller login, per host
+fields:
+  username: {}
+  password: {secret: true}
+  ipmi-kg:  {secret: true, encoding: raw}
+fallbacks:                          # existing, more generic types only
+  - type: username-password
+    project: {username: username, password: password}
+recipes:
+  env: {username: BMC_USER, password: BMC_PASSWORD, ipmi-kg: BMC_KG}
+```
+
+Validation is the same in every case:
+
+- A definition can't replace a built-in type or one from config.
+- Fallbacks may name only types that already exist.
+- Every projection must fill all the target type's required fields from the
+  new type's fields, and must map secret fields to secret fields.
+- Fallback chains can't loop.
+- `opaque` stays the implicit last step.
+
+**Where created types live.** A backend that can hold metadata advertises
+the `types` capability and stores definitions itself, so the type travels with
+the secrets that use it. The libsecret backend stores each definition as an
+item with attributes `agent-secrets-kind type`, `agent-secrets-type <name>`,
+whose payload is the definition as JSON. That's not secret, but it's where
+the keyring keeps data, and it means a second machine with the same keyring
+gets the type too. A backend without that capability falls back to a
+`types.d/` directory under the server's state directory. On load, the types
+are layered: built-in, then config, then backend-defined. A name defined twice
+at the same layer is an error, the same as an ambiguous secret.
+
+**Self-describing items.** Anything stored through agent-secrets also carries
+`agent-secrets-type`, `agent-secrets-service` and, for multi-field types,
+`agent-secrets-field` attributes. Discovery recognises those without any
+config rule, so a type created on one session is usable from every other
+session straight away.
+
+**Policy.** Defining a type adds metadata and stores no secret, but it does
+change resolution: an entry of a new type that falls back to `api-token` can
+now answer, or make ambiguous, generic `api-token` requests for its service.
+So `types.create` in config is one of:
+
+- `allow` (default): created at once and audited;
+- `triage`: queued like a store and approved by the same reviewer;
+- `deny`.
+
+A `store_secret` for a type that doesn't exist yet must include the
+definition. The two are reviewed and approved together, whatever
+`types.create` says.
+
 ## Recipes
 
 | Recipe | What happens | Where |
@@ -197,7 +261,7 @@ Go interface (simplified):
 ```go
 type Backend interface {
     Name() string
-    Caps() Caps // Enumerate, Store, Delete, ValueAllowed, ExtraRecipes
+    Caps() Caps // Enumerate, Store, Delete, ValueAllowed, Types, ExtraRecipes
 
     // Get reads one field. ref is the backend-specific locator from the
     // catalog entry (keyring attributes, a pass path, an op:// URI, ...).
@@ -205,6 +269,8 @@ type Backend interface {
 
     // Optional, by Caps:
     Enumerate(ctx context.Context) ([]Item, error) // metadata only, never values
+    Types(ctx context.Context) ([]TypeDef, error)  // created types it holds (Caps.Types)
+    DefineType(ctx context.Context, t TypeDef) error
     Store(ctx context.Context, ref Ref, label string, value Secret) error
     Delete(ctx context.Context, ref Ref) error
     Recipe(ctx context.Context, name string, e *Entry, cmd *Command) error // extra modes
@@ -273,6 +339,7 @@ types:
   supported: [github-pat, gitlab-pat, forgejo-token, git-host-credential,
               s3-credentials, aws-access-key, api-token, username-password, opaque]
   pin: []                          # types that must not fall back
+  create: allow                    # allow | triage | deny, for runtime-created types
   define:                          # environment-specific types
     example.com/bmc-login:
       fields: {username: {}, password: {secret: true}, ipmi-kg: {secret: true}}
