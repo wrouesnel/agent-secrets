@@ -1,6 +1,6 @@
 # agent-secrets: design
 
-Status: draft for review. Nothing here is built yet.
+Status: agreed; prototype in progress.
 
 ## Purpose
 
@@ -107,13 +107,24 @@ also how the human or the triage agent administers the server (`list`,
 | `s3-credentials` | `access-key-id*`, `secret-access-key*`, `endpoint`, `region`, `bucket` | env `AWS_*`, `AWS_ENDPOINT_URL`, `RCLONE_S3_*`, `MC_HOST_<alias>` | `aws-access-key` |
 | `aws-access-key` | `access-key-id*`, `secret-access-key*`, `session-token*`, `region` | env `AWS_*` | none |
 | `oauth-token` | `access-token*`, `refresh-token*`, `expiry` | env, header | `api-token` |
-| `oauth-client` | `client-id`, `client-secret*`, `token-url`, `scopes` | env | `opaque` |
+| `oauth-client` | `client-id`, `client-secret*`, `token-url`, `scopes` | env | none |
 | `api-token` | `token*`, `header`, `scheme` | env `API_TOKEN` (renamable); `value` if allowed | none (generic root) |
 | `username-password` | `username`, `password*` | env `USERNAME`/`PASSWORD` (renamable) | none (generic root) |
 | `ssh-key` | `private-key*`, `passphrase*` | file (0600) + `SSH_KEY_FILE` | none |
 | `tls-client-cert` | `cert`, `key*`, `ca` | files + `TLS_CERT_FILE`, `TLS_KEY_FILE` | none |
 | `passphrase` | `secret*` | stdin or env | none |
-| `opaque` | any | env per field (`<ID>_<FIELD>`), file | none |
+| `opaque` | any | env per field (`<ID>_<FIELD>`), file | none (the universal last resort) |
+
+Every chain implicitly ends at `opaque`, after the listed fallbacks, so the
+fallback column above shows only the typed steps. People store things however
+they store them: TLS certificates as base64 blobs, an SSH key as a single
+"password" field, a token in a note. If a request for `tls-client-cert` for a
+host finds no typed entry, but there is an untyped entry for that host, it's
+returned with `issued_type: opaque`, its stored field names, any declared
+`encoding` (`raw` or `base64`, which the `file` recipe decodes), and a note
+that the agent has to work out the shape itself. Having the value in an
+unexpected shape beats asking the human for something that's already stored.
+An environment that doesn't want this pins the type.
 
 Field names follow git's credential protocol, Kubernetes Secret types and the
 cloud SDKs, as the prior-art survey recommends. Environments can define more
@@ -141,6 +152,8 @@ entry `id`.
       `git-host-credential` for github.com);
    c. exactly one candidate: answer with it; more than one: return an
       **ambiguity error** listing the candidates' ids; none: try the next `U`.
+   d. after the listed fallbacks, try `opaque` entries that match `S`, under
+      the same exactly-one rule.
 3. Nothing matched: return `not_found`, with the `request_secret` call that
    would fill the gap. The server never prompts implicitly.
 
@@ -399,15 +412,13 @@ types, backend, recipe, outcome. Never values or command output.
   tools above. `elicitation`, the generic `exec` backend and other backends
   follow.
 
-## Open questions
+## Decisions
 
-1. **Fallback trigger.** Read above as "fall back when no entry of the
-   requested type matches this service". The alternative reading is "fall back
-   only when the environment doesn't support the requested type at all, and
-   report not-found otherwise". The first is more useful; the second is
-   stricter. Pinning covers the strict case per type.
-2. **`run_with_secret` vs CLI only.** Both are planned. The CLI covers almost
-   everything; the tool exists for clients without a shell.
-3. **`get_secret_value`.** Off by default per entry; is it worth having at
-   all? The brief allows it "where that's the backend's choice", so it's kept
-   behind the backend's `value_allowed` flag.
+1. **Fallback trigger:** fall back whenever no entry of the more specific type
+   matches the service, all the way to `opaque`. Pinning a type turns this off
+   for that type.
+2. **`run_with_secret` and the CLI:** both are kept. The CLI covers almost
+   everything; the tool is for clients without a shell.
+3. **`get_secret_value`:** kept, but off unless the entry or backend sets
+   `value_allowed`. A refusal names the recipes that are allowed.
+4. **Language and layout:** Go, following golang-template.
