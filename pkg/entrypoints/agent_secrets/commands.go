@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"go.yaml.in/yaml/v4"
 
@@ -234,12 +235,13 @@ func (c *GitCredentialCmd) Run(ctx context.Context, a *App) error {
 
 // RequestCmd asks for a missing secret.
 type RequestCmd struct {
-	Type       string   `help:"Secret type."                             required:""`
-	Service    string   `help:"Host or service."                         required:""`
-	Reason     string   `help:"What it's for."                           required:""`
+	Type       string   `help:"Secret type."                                     required:""`
+	Service    string   `help:"Host or service."                                 required:""`
+	Reason     string   `help:"Why it's needed."                                 required:""`
+	Use        string   `help:"What it will be used for: commands, APIs, hosts."`
 	Account    string   `help:"Account or username it should belong to."`
 	Scope      []string `help:"Permissions it needs (repeatable)."`
-	ProposedID string   `help:"Catalog id to give it."                   name:"id"`
+	ProposedID string   `help:"Catalog id to give it."                           name:"id"`
 }
 
 func (c *RequestCmd) Run(ctx context.Context, a *App) error {
@@ -247,7 +249,7 @@ func (c *RequestCmd) Run(ctx context.Context, a *App) error {
 	if err != nil {
 		return err
 	}
-	rec, err := b.RequestSecret(ctx, broker.SecretRequest{Type: c.Type, Service: c.Service, Reason: c.Reason,
+	rec, err := b.RequestSecret(ctx, broker.SecretRequest{Type: c.Type, Service: c.Service, Reason: c.Reason, Use: c.Use,
 		Account: c.Account, Scopes: c.Scope, ProposedID: c.ProposedID})
 	if err != nil {
 		return err
@@ -281,6 +283,7 @@ type StoreCmd struct {
 	Type        string            `help:"Secret type."                                                          required:""`
 	Service     string            `help:"Host or service."                                                      required:""`
 	Reason      string            `help:"Why it should be kept; the reviewer reads this."                       required:""`
+	Use         string            `help:"What it will be used for: commands, APIs, hosts. Helps the reviewer."`
 	StdinField  string            `help:"Field the stdin value is for (default: the type's only secret field)."`
 	Field       map[string]string `help:"Other (non-secret) field values: name=value."`
 	ProposedID  string            `help:"Catalog id to give it."                                                name:"id"`
@@ -331,7 +334,7 @@ func (c *StoreCmd) Run(ctx context.Context, a *App) error {
 		vals[k] = secret.FromString(v)
 	}
 	defer vals.Wipe()
-	res, err := b.Store(ctx, triage.StoreRequest{Type: c.Type, Service: c.Service, Reason: c.Reason, ProposedID: c.ProposedID,
+	res, err := b.Store(ctx, triage.StoreRequest{Type: c.Type, Service: c.Service, Reason: c.Reason, Use: c.Use, ProposedID: c.ProposedID,
 		Description: c.Description, Attributes: c.Attr, Values: vals, TypeDef: def})
 	if err != nil {
 		return err
@@ -411,9 +414,10 @@ func (c *TypesDefineCmd) Run(ctx context.Context, a *App) error {
 
 // TriageCmd reviews requests.
 type TriageCmd struct {
-	List    TriageListCmd    `cmd:"" default:"1"                                                                            help:"List requests (pending by default)."`
+	List    TriageListCmd    `cmd:"" default:"1"                                                                               help:"List requests (pending by default)."`
 	Show    TriageShowCmd    `cmd:"" help:"Show one request."`
 	Approve TriageApproveCmd `cmd:"" help:"Approve a request: store the value at its final attributes, or define the type."`
+	Verify  TriageVerifyCmd  `cmd:"" help:"Run a check command with the pending value in env vars; prints only the exit code."`
 	Reject  TriageRejectCmd  `cmd:"" help:"Reject a request and delete its quarantined value."`
 	Gc      TriageGcCmd      `cmd:"" help:"Expire old requests and remove leftovers."`
 }
@@ -512,6 +516,38 @@ func shq(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+type TriageVerifyCmd struct {
+	ID      string        `arg:""`
+	Env     []string      `help:"VAR (the only secret field) or VAR=field; repeatable." required:""`
+	Timeout time.Duration `default:"2m"                                                 help:"Give up after this long."`
+	Command []string      `arg:""                                                       help:"The check command, after --. Its output is discarded." passthrough:""`
+}
+
+func (c *TriageVerifyCmd) Run(ctx context.Context, a *App) error {
+	b, err := a.Broker(ctx, "cli")
+	if err != nil {
+		return err
+	}
+	env := map[string]string{}
+	for _, e := range c.Env {
+		name, field, _ := strings.Cut(e, "=")
+		env[name] = field
+	}
+	argv := c.Command
+	if len(argv) > 0 && argv[0] == "--" {
+		argv = argv[1:]
+	}
+	code, err := b.Triage.Verify(ctx, c.ID, b.Session, env, argv, c.Timeout)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.StdOut, "Check exited %d.\n", code)
+	if code != 0 {
+		return ExitCode(code)
+	}
+	return nil
 }
 
 type TriageRejectCmd struct {

@@ -42,6 +42,7 @@ type Request struct {
 	Type       string            `json:"type"`
 	Service    string            `json:"service,omitempty"`
 	Reason     string            `json:"reason,omitempty"`
+	Use        string            `json:"intended_use,omitempty"`
 	Account    string            `json:"account,omitempty"`
 	Scopes     []string          `json:"scopes,omitempty"`
 	ProposedID string            `json:"proposed_id,omitempty"`
@@ -49,6 +50,8 @@ type Request struct {
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Fields lists the type's fields, marking secret ones with "*".
 	Fields []string `json:"fields,omitempty"`
+	// Shapes summarise each pending value without revealing it.
+	Shapes map[string]string `json:"value_shapes,omitempty"`
 }
 
 // Result is a channel's answer.
@@ -90,6 +93,15 @@ type Delegate struct {
 
 func (d *Delegate) Name() string { return d.name }
 
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func attrPairs(attrs map[string]string) string {
 	keys := make([]string, 0, len(attrs))
 	for k := range attrs {
@@ -115,6 +127,9 @@ func Message(r Request) string {
 		b.WriteString(".\n")
 		if r.Reason != "" {
 			fmt.Fprintf(&b, "Reason: %s\n", r.Reason)
+		}
+		if r.Use != "" {
+			fmt.Fprintf(&b, "Intended use: %s\n", r.Use)
 		}
 		if r.Account != "" {
 			fmt.Fprintf(&b, "Account: %s\n", r.Account)
@@ -148,8 +163,20 @@ func Message(r Request) string {
 		if r.Reason != "" {
 			fmt.Fprintf(&b, "Reason: %s\n", r.Reason)
 		}
+		if r.Use != "" {
+			fmt.Fprintf(&b, "Intended use: %s\n", r.Use)
+		}
 		if r.Requester != "" {
 			fmt.Fprintf(&b, "Requested by: %s\n", r.Requester)
+		}
+		if len(r.Attributes) > 0 {
+			fmt.Fprintf(&b, "Would be stored under: %s (plus agent-secrets-field <field> per secret field)\n", attrPairs(r.Attributes))
+		}
+		for _, f := range sortedKeys(r.Shapes) {
+			fmt.Fprintf(&b, "Value %s: %s\n", f, r.Shapes[f])
+		}
+		if r.Kind == KindStoreReview {
+			fmt.Fprintf(&b, "Check it against the service without seeing it: agent-secrets triage verify %s --env VAR -- <check command>\n", r.ID)
 		}
 		fmt.Fprintf(&b, "Review it with: agent-secrets triage show %s; then agent-secrets triage approve %s or agent-secrets triage reject %s --reason \"...\"", r.ID, r.ID, r.ID)
 	}

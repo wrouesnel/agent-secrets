@@ -442,9 +442,32 @@ writes a catalogued entry directly when the policy is `triage`:
 Policy `deny` refuses all stores; `direct` writes straight to the final
 location (for single-user throwaway environments).
 
-**Session identity.** The server records who asked as the MCP client's name
-plus `$AGENT_SECRETS_SESSION` if the launcher sets it. This is for audit and
-the self-approval check, not security.
+**Review material.** A pending record gives the reviewer what they need
+without the value:
+- the reason, and the intended use (which commands, APIs or hosts);
+- the attributes approval would store it under, and how it would be looked
+  up;
+- a shape for each secret field: its length, its line count, the classes of
+  character in it, and a match against well-known token prefixes (`ghp_`,
+  `glpat-`, `sk-or-`, PEM headers and so on), so a wrong paste shows up.
+
+The same details are in the reviewer's notification.
+
+**Verify.** `agent-secrets triage verify <id> --env VAR[=field] -- <check>`
+runs a check command, for example a call to the service's API, with the
+pending value in an environment variable. It reports only the exit code and
+throws the command's output away, so the reviewer can test a credential
+against its service without copying it out of quarantine. Each check is
+recorded in the record: who ran it, when, the command and the exit code.
+
+**Session identity.** The server records who asked: the MCP client's name,
+plus `$AGENT_SECRETS_SESSION`, or else a configurable list of variables that
+identify sessions, with `CLAUDE_CODE_SESSION_ID` by default. Approvals and
+rejections record the reviewer and the time. The self-approval check compares
+these identities. It is **advisory only**: a session can set
+`AGENT_SECRETS_SESSION` to anything and so approve its own request. That is
+in keeping with the non-goals above. The check stops accidents, and the
+record and the audit log show who did what. It is not a control.
 
 ## Audit
 

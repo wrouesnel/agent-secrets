@@ -459,6 +459,7 @@ type SecretRequest struct {
 	Type       string   `json:"type"`
 	Service    string   `json:"service"`
 	Reason     string   `json:"reason"`
+	Use        string   `json:"intended_use,omitempty"`
 	Account    string   `json:"account,omitempty"`
 	Scopes     []string `json:"scopes,omitempty"`
 	ProposedID string   `json:"proposed_id,omitempty"`
@@ -490,7 +491,7 @@ func (b *Broker) RequestSecret(ctx context.Context, req SecretRequest) (*triage.
 		proposed = strings.Trim(strings.NewReplacer(" ", "-", ":", "-").Replace(req.Type+"/"+req.Service), "/")
 	}
 	cr := channel.Request{
-		ID: id, Kind: channel.KindSecret, Type: req.Type, Service: req.Service, Reason: req.Reason,
+		ID: id, Kind: channel.KindSecret, Type: req.Type, Service: req.Service, Reason: req.Reason, Use: req.Use,
 		Account: req.Account, Scopes: req.Scopes, ProposedID: proposed, Requester: b.Session,
 		Attributes: map[string]string{backend.AttrType: req.Type, backend.AttrService: req.Service, backend.AttrID: proposed},
 	}
@@ -591,7 +592,12 @@ func (b *Broker) notifyReviewer(ctx context.Context, rec *triage.Record) *channe
 	if rec.Kind == triage.KindType {
 		kind = channel.KindTypeReview
 	}
-	res, err := ch.Send(ctx, channel.Request{ID: rec.ID, Kind: kind, Type: rec.Type, Service: rec.Service, Reason: rec.Reason, Requester: rec.Requester})
+	shapes := map[string]string{}
+	for f, sh := range rec.Shapes {
+		shapes[f] = sh.Summary()
+	}
+	res, err := ch.Send(ctx, channel.Request{ID: rec.ID, Kind: kind, Type: rec.Type, Service: rec.Service, Reason: rec.Reason,
+		Use: rec.Use, Requester: rec.Requester, Attributes: rec.ProposedAttrs, Shapes: shapes})
 	if err != nil {
 		res = channel.Result{Status: channel.StatusFailed, Channel: name, Detail: err.Error()}
 	}

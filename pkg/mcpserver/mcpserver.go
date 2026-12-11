@@ -97,7 +97,8 @@ type valueIn struct {
 type requestIn struct {
 	Type       string   `json:"type"                  jsonschema:"the secret type needed"`
 	Service    string   `json:"service"               jsonschema:"host or service it is for"`
-	Reason     string   `json:"reason"                jsonschema:"what it is for, shown to whoever provides it"`
+	Reason     string   `json:"reason"                jsonschema:"why it is needed, shown to whoever provides it"`
+	Use        string   `json:"use,omitempty"         jsonschema:"what you will do with it: which commands, APIs or hosts"`
 	Account    string   `json:"account,omitempty"     jsonschema:"account or username it should belong to"`
 	Scopes     []string `json:"scopes,omitempty"      jsonschema:"permissions or scopes it needs"`
 	ProposedID string   `json:"proposed_id,omitempty" jsonschema:"catalog id to give it"`
@@ -111,6 +112,7 @@ type storeIn struct {
 	Type           string            `json:"type"                      jsonschema:"secret type; if it doesn't exist yet, also send type_definition"`
 	Service        string            `json:"service"                   jsonschema:"host or service it is for"`
 	Reason         string            `json:"reason"                    jsonschema:"why it should be kept; the reviewer reads this"`
+	Use            string            `json:"use,omitempty"             jsonschema:"what it will be used for: which commands, APIs or hosts; helps the reviewer"`
 	Fields         map[string]string `json:"fields"                    jsonschema:"field values, such as {\"token\": \"...\"}"`
 	ProposedID     string            `json:"proposed_id,omitempty"     jsonschema:"catalog id to give it"`
 	Description    string            `json:"description,omitempty"     jsonschema:"what it is, for the catalog"`
@@ -132,6 +134,13 @@ type approveIn struct {
 	FinalID    string            `json:"final_id,omitempty"   jsonschema:"catalog id to store it as, instead of the proposed one"`
 	Attributes map[string]string `json:"attributes,omitempty" jsonschema:"extra or replacement attributes"`
 	Overwrite  bool              `json:"overwrite,omitempty"  jsonschema:"replace an existing entry with the same id or attributes"`
+}
+
+type verifyIn struct {
+	ID             string            `json:"id"`
+	Env            map[string]string `json:"env"                       jsonschema:"VAR -> field (empty for the only secret field)"`
+	Argv           []string          `json:"argv"                      jsonschema:"check command; its output is discarded"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 }
 
 type rejectIn struct {
@@ -201,7 +210,7 @@ func (s *Server) MCP(version string) *mcp.Server {
 		func(ctx context.Context, req *mcp.CallToolRequest, in requestIn) (*mcp.CallToolResult, any, error) {
 			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
 				return b.RequestSecret(ctx, broker.SecretRequest{Type: in.Type, Service: in.Service, Reason: in.Reason,
-					Account: in.Account, Scopes: in.Scopes, ProposedID: in.ProposedID})
+					Use: in.Use, Account: in.Account, Scopes: in.Scopes, ProposedID: in.ProposedID})
 			})
 		})
 
@@ -218,7 +227,7 @@ func (s *Server) MCP(version string) *mcp.Server {
 					vals[k] = secret.FromString(v)
 				}
 				defer vals.Wipe()
-				return b.Store(ctx, triage.StoreRequest{Type: in.Type, Service: in.Service, Reason: in.Reason, ProposedID: in.ProposedID,
+				return b.Store(ctx, triage.StoreRequest{Type: in.Type, Service: in.Service, Reason: in.Reason, Use: in.Use, ProposedID: in.ProposedID,
 					Description: in.Description, Attributes: in.Attributes, Values: vals, TypeDef: in.TypeDefinition})
 			})
 		})
@@ -247,6 +256,13 @@ func (s *Server) MCP(version string) *mcp.Server {
 			func(ctx context.Context, req *mcp.CallToolRequest, in approveIn) (*mcp.CallToolResult, any, error) {
 				return s.with(ctx, req, func(b *broker.Broker) (any, error) {
 					return b.Triage.Approve(ctx, in.ID, b.Session, triage.ApproveOptions{FinalID: in.FinalID, Attributes: in.Attributes, Overwrite: in.Overwrite})
+				})
+			})
+		mcp.AddTool(srv, tool("triage_verify", "Check a pending value against its service without seeing it: run a command with the value in an env var and get only the exit code."),
+			func(ctx context.Context, req *mcp.CallToolRequest, in verifyIn) (*mcp.CallToolResult, any, error) {
+				return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+					code, err := b.Triage.Verify(ctx, in.ID, b.Session, in.Env, in.Argv, time.Duration(in.TimeoutSeconds)*time.Second)
+					return map[string]any{"id": in.ID, "exit_code": code}, err
 				})
 			})
 		mcp.AddTool(srv, tool("triage_reject", "Reject a pending store or type; its quarantined value is deleted."),

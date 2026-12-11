@@ -46,6 +46,7 @@ type Record struct {
 	Updated     time.Time         `json:"updated"`
 	Requester   string            `json:"requester"`
 	Reason      string            `json:"reason,omitempty"`
+	Use         string            `json:"intended_use,omitempty"`
 	Type        string            `json:"type,omitempty"`
 	Service     string            `json:"service,omitempty"`
 	ProposedID  string            `json:"proposed_id,omitempty"`
@@ -55,11 +56,19 @@ type Record struct {
 	Plain       map[string]string `json:"plain_fields,omitempty"`
 	Attributes  map[string]string `json:"attributes,omitempty"`
 	TypeDef     *types.Def        `json:"type_definition,omitempty"`
-	Reviewer    string            `json:"reviewer,omitempty"`
-	Decision    string            `json:"decision,omitempty"`
-	FinalID     string            `json:"final_id,omitempty"`
-	FinalAttrs  map[string]string `json:"final_attributes,omitempty"`
-	Usage       string            `json:"usage,omitempty"`
+	// Shapes describe each secret field's value without revealing it.
+	Shapes map[string]Shape `json:"value_shapes,omitempty"`
+	// ProposedAttrs are the attributes approval would store it under, before
+	// the per-field attribute agent-secrets-field is added.
+	ProposedAttrs  map[string]string `json:"proposed_attributes,omitempty"`
+	ProposedLookup string            `json:"proposed_lookup,omitempty"`
+	Verifications  []Verification    `json:"verifications,omitempty"`
+	Reviewer       string            `json:"reviewer,omitempty"`
+	ReviewedAt     *time.Time        `json:"reviewed_at,omitempty"`
+	Decision       string            `json:"decision,omitempty"`
+	FinalID        string            `json:"final_id,omitempty"`
+	FinalAttrs     map[string]string `json:"final_attributes,omitempty"`
+	Usage          string            `json:"usage,omitempty"`
 }
 
 // Manager runs triage for one environment.
@@ -167,6 +176,7 @@ type StoreRequest struct {
 	Type        string
 	Service     string
 	Reason      string
+	Use         string
 	ProposedID  string
 	Description string
 	Attributes  map[string]string
@@ -266,13 +276,19 @@ func (m *Manager) Submit(ctx context.Context, req StoreRequest) (*Record, error)
 	now := m.now()
 	r := &Record{
 		ID: newID("p-"), Kind: KindStore, Status: StatusPending, Created: now, Updated: now,
-		Requester: req.Requester, Reason: req.Reason, Type: req.Type, Service: req.Service,
+		Requester: req.Requester, Reason: req.Reason, Use: req.Use, Type: req.Type, Service: req.Service,
 		ProposedID: req.ProposedID, Description: req.Description, Backend: b.Name(),
 		SecretKeys: secretKeys, Plain: plain, Attributes: req.Attributes,
 	}
 	if req.TypeDef != nil {
 		r.TypeDef = def
 	}
+	r.Shapes = map[string]Shape{}
+	for _, k := range secretKeys {
+		r.Shapes[k] = ShapeOf(req.Values[k])
+	}
+	r.ProposedAttrs = r.finalAttrs(r.defaultFinalID(), nil)
+	r.ProposedLookup = fmt.Sprintf("agent-secrets find '#%s'", r.defaultFinalID())
 	for _, k := range secretKeys {
 		label := fmt.Sprintf("agent-secrets pending %s %s", r.ID, k)
 		if err := b.Store(ctx, quarantineRef(r.ID, k), label, req.Values[k], false); err != nil {
@@ -398,6 +414,7 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 			return nil, err
 		}
 		r.Status, r.Reviewer, r.Updated = StatusApproved, reviewer, m.now()
+		r.ReviewedAt = &r.Updated
 		r.Usage = fmt.Sprintf("Type %s is defined.", r.TypeDef.Name)
 		m.Audit.Record(audit.Event{Session: reviewer, Action: "type.approve", ID: r.ID, Type: r.Type, Outcome: "approved"})
 		return r, m.save(r)
@@ -416,27 +433,12 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 	}
 	finalID := opts.FinalID
 	if finalID == "" {
-		finalID = r.ProposedID
-	}
-	if finalID == "" {
-		finalID = slugRe.ReplaceAllString(r.Type+"/"+r.Service, "-")
+		finalID = r.defaultFinalID()
 	}
 	if e := m.Catalog.Find(finalID); e != nil && !opts.Overwrite {
 		return nil, fmt.Errorf("entry %s exists already; pass --overwrite to replace it, or choose another id", finalID)
 	}
-	base := map[string]string{}
-	for k, v := range r.Attributes {
-		base[k] = v
-	}
-	for k, v := range opts.Attributes {
-		base[k] = v
-	}
-	base[backend.AttrType] = r.Type
-	base[backend.AttrService] = r.Service
-	base[backend.AttrID] = finalID
-	for k, v := range r.Plain {
-		base["agent-secrets-f-"+k] = v
-	}
+	base := r.finalAttrs(finalID, opts.Attributes)
 	refs := map[string]backend.Ref{}
 	for _, k := range r.SecretKeys {
 		ref := backend.Ref(base).Clone()
@@ -477,10 +479,38 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 	}
 	m.dropQuarantine(ctx, r)
 	r.Status, r.Reviewer, r.Updated, r.FinalID = StatusApproved, reviewer, m.now(), finalID
+	r.ReviewedAt = &r.Updated
 	r.FinalAttrs = base
 	r.Usage = fmt.Sprintf("agent-secrets exec '#%s' -- <command>   (or find_secret with id %s)", finalID, finalID)
 	m.Audit.Record(audit.Event{Session: reviewer, Action: "store.approve", ID: r.ID, Entry: finalID, Type: r.Type, Backend: r.Backend, Outcome: "approved"})
 	return r, m.save(r)
+}
+
+func (r *Record) defaultFinalID() string {
+	if r.ProposedID != "" {
+		return r.ProposedID
+	}
+	return slugRe.ReplaceAllString(r.Type+"/"+r.Service, "-")
+}
+
+// finalAttrs are the attributes an approved value is stored under (each
+// secret field also gets agent-secrets-field): the requester's proposed
+// attributes, the reviewer's amendments, and the self-describing ones.
+func (r *Record) finalAttrs(finalID string, amend map[string]string) map[string]string {
+	base := map[string]string{}
+	for k, v := range r.Attributes {
+		base[k] = v
+	}
+	for k, v := range amend {
+		base[k] = v
+	}
+	base[backend.AttrType] = r.Type
+	base[backend.AttrService] = r.Service
+	base[backend.AttrID] = finalID
+	for k, v := range r.Plain {
+		base["agent-secrets-f-"+k] = v
+	}
+	return base
 }
 
 // Reject deletes the quarantined values and records the reason.
@@ -494,6 +524,7 @@ func (m *Manager) Reject(ctx context.Context, id, reviewer, reason string) (*Rec
 	}
 	m.dropQuarantine(ctx, r)
 	r.Status, r.Reviewer, r.Decision, r.Updated = StatusRejected, reviewer, reason, m.now()
+	r.ReviewedAt = &r.Updated
 	m.Audit.Record(audit.Event{Session: reviewer, Action: r.Kind + ".reject", ID: r.ID, Type: r.Type, Outcome: "rejected", Detail: reason})
 	return r, m.save(r)
 }
