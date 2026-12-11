@@ -1,0 +1,18 @@
+# Build output
+/agent-secrets
+/dist/
+/bin/
+*.test
+*.out
+coverage.*
+
+# Local configuration and state (may reference real secret locations)
+config.yaml
+*.local.yaml
+.env
+.env.*
+
+# Editors
+.idea/
+.vscode/
+*.swp
