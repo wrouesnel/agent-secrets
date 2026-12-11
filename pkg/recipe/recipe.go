@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/wrouesnel/agent-secrets/pkg/proc"
 	"github.com/wrouesnel/agent-secrets/pkg/secret"
 	"github.com/wrouesnel/agent-secrets/pkg/types"
 )
@@ -95,24 +98,19 @@ func expand(tmpl string, vals secret.Fields) (string, bool) {
 // Prepare builds the environment, files or stdin for one command. def is the
 // issued type's definition; vals are its field values, already projected.
 func Prepare(def *types.Def, vals secret.Fields, opts Options) (*Prepared, error) {
-	p := &Prepared{}
-	for name, v := range vals {
-		// Scrub secret fields, and every field of untyped values; leave
-		// usernames, endpoints and the like readable.
-		if f, known := def.Fields[name]; known && !f.Secret {
-			continue
-		}
-		if v.Len() >= 4 {
-			p.secrets = append(p.secrets, append([]byte(nil), v.Bytes()...))
-		}
+	if err := checkEnvNames(opts.Env); err != nil {
+		return nil, err
 	}
+	// Scrub secret fields, and every field of untyped values; leave
+	// usernames, endpoints and the like readable.
+	p := &Prepared{secrets: scrubForms(def, vals)}
 	setVar := func(name, value string) {
 		p.Env = append(p.Env, name+"="+value)
 		p.Vars = append(p.Vars, name)
 	}
 	writeFile := func(field string) (string, error) {
 		if p.dir == "" {
-			dir, err := os.MkdirTemp("", "agent-secrets-*")
+			dir, err := os.MkdirTemp(TempBase(), tempPrefix())
 			if err != nil {
 				return "", err
 			}
@@ -127,7 +125,7 @@ func Prepare(def *types.Def, vals secret.Fields, opts Options) (*Prepared, error
 			}
 			data = dec.Bytes()
 		}
-		path := filepath.Join(p.dir, strings.ReplaceAll(field, "/", "_"))
+		path := filepath.Join(p.dir, fileName(field))
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			return "", err
 		}
@@ -239,12 +237,17 @@ type Stdio struct {
 }
 
 // Run executes argv with the prepared secret, without a shell. It returns
-// the child's exit code; err is set only if the child couldn't be run.
-func Run(ctx context.Context, argv []string, p *Prepared, cwd string, stdio Stdio) (int, error) {
+// the child's exit code (128+n if it was killed by signal n); err is set
+// only if the child couldn't be run. When ctx ends the child gets SIGTERM,
+// then SIGKILL. With isolate (for children whose output is captured rather
+// than attached to a terminal) it runs in its own process group, and
+// anything left of that group is killed when it exits.
+func Run(ctx context.Context, argv []string, p *Prepared, cwd string, stdio Stdio, isolate bool) (int, error) {
 	if len(argv) == 0 {
 		return 0, errors.New("no command given")
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	proc.Prepare(cmd, isolate)
 	cmd.Env = append(os.Environ(), p.Env...)
 	cmd.Dir = cwd
 	cmd.Stdout, cmd.Stderr = stdio.Out, stdio.Err
@@ -255,25 +258,73 @@ func Run(ctx context.Context, argv []string, p *Prepared, cwd string, stdio Stdi
 		cmd.Stdin = stdio.In
 	}
 	err := cmd.Run()
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), nil
+	proc.Reap(cmd, isolate)
+	code, ok := proc.ExitCode(err)
+	if !ok {
+		return code, err
 	}
-	if err != nil {
-		return 127, err
-	}
-	return 0, nil
+	return code, nil
 }
 
-// Scrub replaces the prepared values, and their base64 forms, in captured
-// output with "[secret]". It prevents accidents, not deliberate leaks.
+// Scrub replaces the prepared values, and the encodings of them listed in
+// scrubForms, in captured output with "[secret]". It prevents accidents,
+// not deliberate leaks.
 func (p *Prepared) Scrub(out []byte) []byte {
 	for _, s := range p.secrets {
 		out = bytes.ReplaceAll(out, s, []byte("[secret]"))
-		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
-			out = bytes.ReplaceAll(out, []byte(enc.EncodeToString(s)), []byte("[secret]"))
+	}
+	return out
+}
+
+// minScrubLen is the shortest value scrubbed: shorter ones would mangle
+// ordinary output, and aren't plausible secrets.
+const minScrubLen = 4
+
+// scrubForms returns the forms of the values to look for in output, longest
+// first so that a value containing another is replaced whole: each value as
+// stored, without surrounding whitespace, decoded (for base64 fields),
+// base64-encoded, URL-encoded and JSON-escaped, and the HTTP Basic
+// credential of each user:secret pair.
+func scrubForms(def *types.Def, vals secret.Fields) [][]byte {
+	var raw [][]byte
+	var plain []string
+	for name, v := range vals {
+		f, known := def.Fields[name]
+		if known && !f.Secret {
+			plain = append(plain, v.Reveal())
+			continue
+		}
+		raw = append(raw, v.Bytes(), bytes.TrimSpace(v.Bytes()))
+		if known && f.Encoding == "base64" {
+			if dec, err := v.DecodeBase64(); err == nil {
+				raw = append(raw, dec.Bytes(), bytes.TrimSpace(dec.Bytes()))
+			}
 		}
 	}
+	seen := map[string]bool{}
+	var out [][]byte
+	add := func(b []byte) {
+		if len(b) < minScrubLen || seen[string(b)] {
+			return
+		}
+		seen[string(b)] = true
+		out = append(out, append([]byte(nil), b...))
+	}
+	for _, r := range raw {
+		add(r)
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			add([]byte(enc.EncodeToString(r)))
+		}
+		add([]byte(url.QueryEscape(string(r))))
+		add([]byte(url.PathEscape(string(r))))
+		if j, err := json.Marshal(string(r)); err == nil {
+			add(j[1 : len(j)-1])
+		}
+		for _, u := range plain {
+			add([]byte(base64.StdEncoding.EncodeToString([]byte(u + ":" + string(r)))))
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
 	return out
 }
 

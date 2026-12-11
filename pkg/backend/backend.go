@@ -24,6 +24,11 @@ const (
 	AttrID      = "agent-secrets-id"      // the catalog entry id
 	AttrField   = "agent-secrets-field"   // the field, for multi-field types
 	AttrPending = "agent-secrets-pending" // pending store id, for quarantined values
+	AttrOwner   = "agent-secrets-owner"   // which state directory a quarantined value belongs to
+
+	// ReservedPrefix starts the attributes agent-secrets manages itself;
+	// requesters and reviewers can't set them.
+	ReservedPrefix = "agent-secrets-"
 
 	KindType    = "type"
 	KindPending = "pending"

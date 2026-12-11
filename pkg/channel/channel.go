@@ -3,7 +3,6 @@
 package channel
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wrouesnel/agent-secrets/pkg/config"
+	"github.com/wrouesnel/agent-secrets/pkg/proc"
 )
 
 // Kinds of request.
@@ -205,8 +205,10 @@ func (e *Exec) Name() string { return e.name }
 var argRe = regexp.MustCompile(`\{([a-z_.]+)\}`)
 
 // Args expands the command template. "{attrs...}" as a whole argument
-// expands to the attribute pairs as separate arguments.
-func (e *Exec) Args(r Request) []string {
+// expands to the attribute pairs as separate arguments. Values come from
+// the requesting agent, so an argument that a value turns into an option
+// (one starting with "-" where the template's didn't) is refused.
+func (e *Exec) Args(r Request) ([]string, error) {
 	label := fmt.Sprintf("%s for %s", r.Type, r.Service)
 	if r.ProposedID != "" {
 		label = r.ProposedID
@@ -229,26 +231,37 @@ func (e *Exec) Args(r Request) []string {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
+				if strings.HasPrefix(k, "-") || strings.HasPrefix(r.Attributes[k], "-") {
+					return nil, fmt.Errorf("attribute %q: names and values may not start with '-'", k)
+				}
 				out = append(out, k, r.Attributes[k])
 			}
 			continue
 		}
-		out = append(out, argRe.ReplaceAllStringFunc(a, func(m string) string { return vars[m[1:len(m)-1]] }))
+		arg := argRe.ReplaceAllStringFunc(a, func(m string) string { return vars[m[1:len(m)-1]] })
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(a, "-") {
+			return nil, fmt.Errorf("command argument %q would start with '-' after expansion", a)
+		}
+		out = append(out, arg)
 	}
-	return out
+	return out, nil
 }
 
 func (e *Exec) Send(ctx context.Context, r Request) (Result, error) {
-	args := e.Args(r)
+	args, err := e.Args(r)
+	if err != nil {
+		return Result{Channel: e.name, Status: StatusFailed, Detail: err.Error()}, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	proc.Prepare(cmd, true)
 	data, _ := json.Marshal(r)
 	cmd.Env = append(os.Environ(), "AGENT_SECRETS_REQUEST="+string(data))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	cmd.Stdout = &stderr
-	err := cmd.Run()
+	output := &proc.TailBuffer{Limit: 4096}
+	cmd.Stdout, cmd.Stderr = output, output
+	err = cmd.Run()
+	proc.Reap(cmd, true)
 	res := Result{Channel: e.name}
 	var exitErr *exec.ExitError
 	switch {
@@ -263,7 +276,8 @@ func (e *Exec) Send(ctx context.Context, r Request) (Result, error) {
 		res.Status = StatusExpired
 	default:
 		res.Status = StatusFailed
-		msg := strings.TrimSpace(stderr.String())
+		tail, _ := output.Bytes()
+		msg := strings.TrimSpace(string(tail))
 		if len(msg) > 400 {
 			msg = msg[len(msg)-400:]
 		}

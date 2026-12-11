@@ -4,7 +4,6 @@
 package broker
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"github.com/wrouesnel/agent-secrets/pkg/catalog"
 	"github.com/wrouesnel/agent-secrets/pkg/channel"
 	"github.com/wrouesnel/agent-secrets/pkg/config"
+	"github.com/wrouesnel/agent-secrets/pkg/proc"
 	"github.com/wrouesnel/agent-secrets/pkg/recipe"
 	"github.com/wrouesnel/agent-secrets/pkg/secret"
 	"github.com/wrouesnel/agent-secrets/pkg/triage"
@@ -334,12 +334,13 @@ func (b *Broker) Exec(ctx context.Context, q catalog.Query, argv []string, opts 
 		return 0, err
 	}
 	defer p.Cleanup()
-	return recipe.Run(ctx, argv, p, cwd, stdio)
+	return recipe.Run(ctx, argv, p, cwd, stdio, false)
 }
 
 // CaptureResult is a scrubbed command result.
 type CaptureResult struct {
 	ExitCode  int      `json:"exit_code"`
+	TimedOut  bool     `json:"timed_out,omitempty"`
 	Stdout    string   `json:"stdout"`
 	Stderr    string   `json:"stderr"`
 	Truncated bool     `json:"truncated,omitempty"`
@@ -348,9 +349,13 @@ type CaptureResult struct {
 	Vars      []string `json:"vars,omitempty"`
 }
 
+// captureLimit is how much of each output stream is returned: the end of
+// it. Twice as much is kept while the command runs, so that a value cut in
+// half where the kept output starts is still dropped after scrubbing.
 const captureLimit = 64 * 1024
 
-// ExecCapture runs a command and returns its scrubbed output.
+// ExecCapture runs a command and returns its scrubbed output. The command
+// runs in its own process group, which is stopped at the timeout.
 func (b *Broker) ExecCapture(ctx context.Context, q catalog.Query, argv []string, opts recipe.Options, cwd string, timeout time.Duration) (*CaptureResult, error) {
 	r, p, err := b.Prepare(ctx, q, opts)
 	b.Audit.Record(audit.Event{Session: b.Session, Action: "run_with_secret", Query: q.String(), Entry: entryID(r), Issued: issued(r),
@@ -362,20 +367,23 @@ func (b *Broker) ExecCapture(ctx context.Context, q catalog.Query, argv []string
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var out, errb bytes.Buffer
-	code, err := recipe.Run(ctx, argv, p, cwd, recipe.Stdio{In: strings.NewReader(""), Out: &out, Err: &errb})
+	out, errb := &proc.TailBuffer{Limit: 2 * captureLimit}, &proc.TailBuffer{Limit: 2 * captureLimit}
+	code, err := recipe.Run(runCtx, argv, p, cwd, recipe.Stdio{In: strings.NewReader(""), Out: out, Err: errb}, true)
 	if err != nil {
 		return nil, err
 	}
-	res := &CaptureResult{ExitCode: code, Entry: r.Entry.ID, Issued: r.Issued, Vars: p.Vars}
-	so, se := p.Scrub(out.Bytes()), p.Scrub(errb.Bytes())
-	if len(so) > captureLimit {
-		so, res.Truncated = so[len(so)-captureLimit:], true
+	res := &CaptureResult{ExitCode: code, Entry: r.Entry.ID, Issued: r.Issued, Vars: p.Vars,
+		TimedOut: errors.Is(runCtx.Err(), context.DeadlineExceeded)}
+	so, tso := out.Bytes()
+	se, tse := errb.Bytes()
+	so, se = p.Scrub(so), p.Scrub(se)
+	if tso || len(so) > captureLimit {
+		so, res.Truncated = so[max(0, len(so)-captureLimit):], true
 	}
-	if len(se) > captureLimit {
-		se, res.Truncated = se[len(se)-captureLimit:], true
+	if tse || len(se) > captureLimit {
+		se, res.Truncated = se[max(0, len(se)-captureLimit):], true
 	}
 	res.Stdout, res.Stderr = string(so), string(se)
 	return res, nil
@@ -432,7 +440,8 @@ func (b *Broker) Value(ctx context.Context, q catalog.Query, field string) (secr
 // GitCredential answers git's credential protocol "get" for a host.
 func (b *Broker) GitCredential(ctx context.Context, req map[string]string, w io.Writer) error {
 	host := req["host"]
-	if host == "" {
+	// Only answer for HTTPS, so a token is never sent over plain HTTP.
+	if host == "" || req["protocol"] != "https" {
 		return nil
 	}
 	q := catalog.Query{Type: "git-host-credential", Service: host, Account: req["username"]}

@@ -70,6 +70,9 @@ type AmbiguousError struct {
 }
 
 func (e *AmbiguousError) Error() string {
+	if strings.HasPrefix(e.Type, "#") {
+		return fmt.Sprintf("more than one secret has id %s: %s; give each a distinct id", e.Type[1:], strings.Join(e.Candidates, ", "))
+	}
 	return fmt.Sprintf("more than one %s secret matches: %s; pass an id (#id) to choose", e.Type, strings.Join(e.Candidates, ", "))
 }
 
@@ -112,6 +115,20 @@ func (c *Catalog) isSupported(t string) bool {
 	return c.supported == nil || c.supported[t]
 }
 
+// SetTypes replaces the type registry, for a type defined after the catalog
+// was built. Types created at runtime are always supported.
+func (c *Catalog) SetTypes(reg *types.Registry) {
+	c.Types = reg
+	if c.supported == nil {
+		return
+	}
+	for _, d := range reg.All() {
+		if d.Origin == types.OriginCreated {
+			c.supported[d.Name] = true
+		}
+	}
+}
+
 // Resolve finds the one entry that answers q.
 //
 // With an id, that entry must exist and be of the requested type or one that
@@ -124,6 +141,15 @@ func (c *Catalog) Resolve(q Query) (*Resolution, error) {
 		e := c.Find(q.ID)
 		if e == nil {
 			return nil, fmt.Errorf("%w: no entry %q", ErrNotFound, q.ID)
+		}
+		if base, dup := c.DuplicateOf(q.ID); dup {
+			var ids []string
+			for _, other := range c.Entries {
+				if b, ok := c.duplicate[other.ID]; ok && b == base {
+					ids = append(ids, other.ID)
+				}
+			}
+			return nil, &AmbiguousError{Type: "#" + base, Candidates: ids}
 		}
 		if !c.servesQuery(e, q) {
 			return nil, fmt.Errorf("entry %s is for %q, not %q", e.ID, e.Service, q.Service)

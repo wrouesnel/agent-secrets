@@ -57,9 +57,10 @@ func (l *Libsecret) Kind() string { return "libsecret" }
 func (l *Libsecret) Caps() Caps   { return Caps{Enumerate: true, Store: true, Delete: true, Types: true} }
 
 func (l *Libsecret) connect() error {
-	if l.conn != nil {
+	if l.conn != nil && l.conn.Connected() {
 		return nil
 	}
+	l.conn = nil
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		return fmt.Errorf("connecting to the session bus: %w", err)
@@ -233,6 +234,10 @@ func (l *Libsecret) Get(_ context.Context, ref Ref) (secret.Value, error) {
 			return secret.Value{}, fmt.Errorf("%w: %v", ErrLocked, err)
 		}
 		if err = l.conn.Object(ssName, path).Call(ssItem+".GetSecret", 0, l.session).Store(&s); err != nil {
+			// The keyring daemon may have restarted, taking the session
+			// with it: reconnect on the next call.
+			_ = l.conn.Close()
+			l.conn = nil
 			return secret.Value{}, err
 		}
 	}
@@ -258,6 +263,13 @@ func (l *Libsecret) Store(_ context.Context, ref Ref, label string, v secret.Val
 	}
 	if _, ok := attrs[ssSchemaAttr]; !ok {
 		attrs[ssSchemaAttr] = ssGenericType
+		// CreateItem only replaces an item whose attributes match exactly,
+		// schema included, so reuse the schema of the item being replaced.
+		if replace && len(exact) == 1 {
+			if it, err := l.itemMeta(exact[0]); err == nil && it.Attrs[ssSchemaAttr] != "" {
+				attrs[ssSchemaAttr] = it.Attrs[ssSchemaAttr]
+			}
+		}
 	}
 	props := map[string]dbus.Variant{
 		ssItem + ".Label":      dbus.MakeVariant(label),
@@ -291,6 +303,9 @@ func (l *Libsecret) Delete(_ context.Context, ref Ref) error {
 		var prompt dbus.ObjectPath
 		if err := l.conn.Object(ssName, p).Call(ssItem+".Delete", 0).Store(&prompt); err != nil {
 			return fmt.Errorf("deleting item: %w", err)
+		}
+		if prompt != "/" {
+			return fmt.Errorf("%w: deleting needs an interactive unlock", ErrLocked)
 		}
 	}
 	return nil

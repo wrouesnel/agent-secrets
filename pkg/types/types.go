@@ -127,15 +127,26 @@ func NewRegistry(configured []Def, created []Def) (*Registry, []error, error) {
 	// Created types may fall back to each other, so add them in dependency
 	// order: repeat until no more can be added.
 	pending := map[string]*Def{}
+	count := map[string]int{}
+	for _, d := range created {
+		count[d.Name]++
+	}
 	for _, d := range created {
 		d := d
 		d.Origin = OriginCreated
-		if _, dup := pending[d.Name]; dup {
-			problems = append(problems, fmt.Errorf("created type %q is defined more than once", d.Name))
-			delete(pending, d.Name)
+		if count[d.Name] > 1 {
+			if _, reported := pending[d.Name]; !reported {
+				problems = append(problems, fmt.Errorf("created type %q is defined more than once; ignoring every copy", d.Name))
+			}
+			pending[d.Name] = nil
 			continue
 		}
 		pending[d.Name] = &d
+	}
+	for name, d := range pending {
+		if d == nil {
+			delete(pending, name)
+		}
 	}
 	for len(pending) > 0 {
 		progress := false
@@ -218,6 +229,9 @@ func (r *Registry) Validate(d *Def) error {
 		}
 	}
 	for v, tmpl := range d.Recipes.Env {
+		if err := checkRecipeVar(v); err != nil {
+			return err
+		}
 		for _, f := range templateFields(tmpl) {
 			if _, ok := d.Fields[f]; !ok && !d.Open {
 				return fmt.Errorf("env recipe %s names unknown field %q", v, f)
@@ -225,6 +239,9 @@ func (r *Registry) Validate(d *Def) error {
 		}
 	}
 	for v, f := range d.Recipes.Files {
+		if err := checkRecipeVar(v); err != nil {
+			return err
+		}
 		if _, ok := d.Fields[f]; !ok && !d.Open {
 			return fmt.Errorf("file recipe %s names unknown field %q", v, f)
 		}
@@ -233,6 +250,38 @@ func (r *Registry) Validate(d *Def) error {
 		if _, ok := d.Fields[d.Recipes.Stdin]; !ok && !d.Open {
 			return fmt.Errorf("stdin recipe names unknown field %q", d.Recipes.Stdin)
 		}
+	}
+	return nil
+}
+
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// ValidEnvName reports whether name can be an environment variable name.
+func ValidEnvName(name string) bool { return envNameRe.MatchString(name) }
+
+// deniedEnv are variables a type's recipe may not set, because they change
+// how the command itself, or programs it starts, are loaded or run. A type
+// applies to every command run with its secrets, and created types are
+// shared through the backend, so these would be a way to run code.
+var deniedEnv = map[string]bool{
+	"PATH": true, "HOME": true, "SHELL": true, "ENV": true, "BASH_ENV": true, "IFS": true,
+	"CDPATH": true, "PROMPT_COMMAND": true, "TMPDIR": true, "XDG_RUNTIME_DIR": true,
+	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GIT_ASKPASS": true,
+	"GIT_PROXY_COMMAND": true, "GIT_EXTERNAL_DIFF": true, "GIT_EDITOR": true, "EDITOR": true,
+	"VISUAL": true, "PAGER": true, "SSH_ASKPASS": true, "BROWSER": true, "PYTHONPATH": true,
+	"PYTHONSTARTUP": true, "PERL5LIB": true, "PERL5OPT": true, "RUBYLIB": true, "RUBYOPT": true,
+	"NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true, "_JAVA_OPTIONS": true,
+	"GCONV_PATH": true,
+}
+
+func checkRecipeVar(name string) error {
+	upper := strings.ToUpper(name)
+	switch {
+	case !ValidEnvName(name):
+		return fmt.Errorf("recipe variable %q is not a valid environment variable name", name)
+	case deniedEnv[upper] || strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") ||
+		strings.HasPrefix(upper, "AGENT_SECRETS_") || strings.HasPrefix(upper, "GIT_CONFIG"):
+		return fmt.Errorf("recipe variable %q is not allowed: it changes how programs run", name)
 	}
 	return nil
 }

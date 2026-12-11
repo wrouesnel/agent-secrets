@@ -40,21 +40,25 @@ func New(b *broker.Broker, triageRole bool) *Server {
 	return &Server{b: b, triage: triageRole}
 }
 
-// with runs fn with a fresh catalog and the caller's identity.
+// with runs fn with a fresh catalog and the caller's identity. Each call
+// gets its own copy of the broker, and the lock covers only the refresh, so
+// a long-running command or request doesn't hold up other calls.
 func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(b *broker.Broker) (any, error)) (*mcp.CallToolResult, any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	client := ""
 	if req != nil && req.Session != nil {
 		if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
 			client = p.ClientInfo.Name
 		}
 	}
-	s.b.Session = identity.Who(s.b.Cfg.IdentityEnv, client)
-	if err := s.b.Refresh(ctx); err != nil {
+	s.mu.Lock()
+	b := *s.b
+	b.Session = identity.Who(b.Cfg.IdentityEnv, client)
+	err := b.Refresh(ctx)
+	s.mu.Unlock()
+	if err != nil {
 		return nil, nil, err
 	}
-	out, err := fn(s.b)
+	out, err := fn(&b)
 	if err != nil {
 		return nil, nil, err
 	}

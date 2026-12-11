@@ -104,3 +104,33 @@ func TestCreatedTypeRejections(t *testing.T) {
 		t.Fatalf("loop: got %v", problems)
 	}
 }
+
+func TestRecipeVariablesChecked(t *testing.T) {
+	reg, _, err := NewRegistry(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"LD_PRELOAD", "PATH", "GIT_SSH_COMMAND", "BASH_ENV", "A=B", "1X"} {
+		d := &Def{Name: "example.com/t", Origin: OriginCreated, Fields: map[string]Field{"token": {Secret: true}},
+			Recipes: Recipes{Env: map[string]string{name: "{token}"}}}
+		if err := reg.Validate(d); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	ok := &Def{Name: "example.com/t", Origin: OriginCreated, Fields: map[string]Field{"token": {Secret: true}},
+		Recipes: Recipes{Env: map[string]string{"EXAMPLE_TOKEN": "{token}"}}}
+	if err := reg.Validate(ok); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCreatedTypeDefinedThreeTimes(t *testing.T) {
+	d := Def{Name: "example.com/t", Fields: map[string]Field{"token": {Secret: true}}}
+	reg, problems, err := NewRegistry(nil, []Def{d, d, d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reg.Get(d.Name); ok || len(problems) != 1 {
+		t.Fatalf("registered: %v, problems: %v", ok, problems)
+	}
+}

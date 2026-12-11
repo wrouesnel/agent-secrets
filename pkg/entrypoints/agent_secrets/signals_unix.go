@@ -7,17 +7,9 @@ import (
 	"syscall"
 )
 
-// memProfileSignal triggers a memory profile dump.
+// handledSignals cancel the running command. SIGHUP is included because
+// closing a terminal or tmux pane sends it, and the process must still
+// clean up its temporary files.
 //
 //nolint:gochecknoglobals
-var memProfileSignal os.Signal = syscall.SIGUSR1
-
-// goRoutineDumpSignal triggers a goroutine stack dump.
-//
-//nolint:gochecknoglobals
-var goRoutineDumpSignal os.Signal = syscall.SIGUSR2
-
-// handledSignals are the signals the entrypoint listens for.
-//
-//nolint:gochecknoglobals
-var handledSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, memProfileSignal, goRoutineDumpSignal}
+var handledSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}

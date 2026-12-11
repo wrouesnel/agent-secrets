@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wrouesnel/agent-secrets/pkg/audit"
+	"github.com/wrouesnel/agent-secrets/pkg/proc"
 )
 
 // Verification records one check of a pending value.
@@ -64,7 +64,7 @@ func (m *Manager) Verify(ctx context.Context, id, by string, env map[string]stri
 			if !found {
 				return 0, fmt.Errorf("no field %q in %s", field, id)
 			}
-			sv, err := b.Get(ctx, quarantineRef(r.ID, field))
+			sv, err := b.Get(ctx, m.quarantineRef(r.ID, field))
 			if err != nil {
 				return 0, fmt.Errorf("reading quarantined %s: %w", field, err)
 			}
@@ -80,16 +80,16 @@ func (m *Manager) Verify(ctx context.Context, id, by string, env map[string]stri
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	proc.Prepare(cmd, true)
 	cmd.Env = append(os.Environ(), environ...)
-	cmd.Stdin = strings.NewReader("")
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	code := 0
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			return 0, err
-		}
-		code = exitErr.ExitCode()
+	// No stdin, and output goes to the null device, so the value can't be
+	// echoed back and no pipe can hold the call open.
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	runErr := cmd.Run()
+	proc.Reap(cmd, true)
+	code, ok := proc.ExitCode(runErr)
+	if !ok {
+		return 0, runErr
 	}
 	r.Verifications = append(r.Verifications, Verification{Time: m.now(), By: by, Command: filepath.Base(argv[0]), Vars: vars, ExitCode: code})
 	m.Audit.Record(audit.Event{Session: by, Action: "store.verify", ID: r.ID, Command: argv[0], Outcome: fmt.Sprintf("exit %d", code)})

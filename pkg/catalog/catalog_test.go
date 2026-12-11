@@ -234,3 +234,18 @@ func TestSelfDescribedAndCreatedType(t *testing.T) {
 		t.Fatalf("%+v %v", r.Entry, v)
 	}
 }
+
+func TestDuplicateIDsAreAmbiguous(t *testing.T) {
+	c, _ := testCatalog(t, func(m *backend.Memory) {
+		for _, svc := range []string{"a.example.com", "b.example.com"} {
+			m.Put("dup", backend.Ref{backend.AttrType: "api-token", backend.AttrService: svc, backend.AttrID: "same",
+				backend.AttrField: "token"}, "tok-"+svc)
+		}
+	})
+	for _, id := range []string{"same", "same-2"} {
+		var amb *AmbiguousError
+		if _, err := c.Resolve(Query{ID: id}); !errors.As(err, &amb) {
+			t.Errorf("#%s: %v", id, err)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -169,11 +170,11 @@ type Duration time.Duration
 func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 	s := node.Value
 	if strings.HasSuffix(s, "d") {
-		var n int
-		if _, err := fmt.Sscanf(strings.TrimSuffix(s, "d"), "%d", &n); err != nil {
+		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
+		if err != nil || n < 0 {
 			return fmt.Errorf("invalid duration %q", s)
 		}
-		*d = Duration(time.Duration(n) * 24 * time.Hour)
+		*d = Duration(time.Duration(n * float64(24*time.Hour)))
 		return nil
 	}
 	v, err := time.ParseDuration(s)
@@ -267,8 +268,9 @@ func loadInto(path *pathlib.Path, cfg *Config) error {
 	return nil
 }
 
-// merge adds a drop-in: lists are appended, maps merged, scalars replaced
-// when set.
+// merge adds a drop-in: catalog lists and the types lists are appended,
+// maps merged, and scalars and other lists (such as request.channels)
+// replaced when set.
 func (c *Config) merge(o *Config) {
 	if o.Environment != "" {
 		c.Environment = o.Environment

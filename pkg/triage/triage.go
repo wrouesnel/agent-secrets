@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -106,6 +107,13 @@ func (m *Manager) path(id string) (string, error) {
 		return "", fmt.Errorf("invalid id %q", id)
 	}
 	return filepath.Join(m.pendingDir(), id+".json"), nil
+}
+
+// remove deletes a record.
+func (m *Manager) remove(id string) {
+	if p, err := m.path(id); err == nil {
+		_ = os.Remove(p)
+	}
 }
 
 func (m *Manager) save(r *Record) error {
@@ -248,8 +256,33 @@ func splitFields(def *types.Def, vals secret.Fields) (secretKeys []string, plain
 	return secretKeys, plain, nil
 }
 
-func quarantineRef(id, field string) backend.Ref {
-	return backend.Ref{backend.AttrKind: backend.KindPending, backend.AttrPending: id, backend.AttrField: field}
+func (m *Manager) quarantineRef(id, field string) backend.Ref {
+	return backend.Ref{backend.AttrKind: backend.KindPending, backend.AttrPending: id, backend.AttrField: field,
+		backend.AttrOwner: m.owner()}
+}
+
+// owner identifies this state directory on this host, so that GC run from
+// another machine or state directory sharing the backend leaves this one's
+// quarantined values alone. It is a hash, so it names neither.
+func (m *Manager) owner() string {
+	host, _ := os.Hostname()
+	dir, err := filepath.Abs(m.Dir)
+	if err != nil {
+		dir = m.Dir
+	}
+	sum := sha256.Sum256([]byte(host + "\x00" + dir))
+	return hex.EncodeToString(sum[:8])
+}
+
+// checkAttributes refuses attributes agent-secrets or the Secret Service
+// manage themselves.
+func checkAttributes(attrs map[string]string) error {
+	for k := range attrs {
+		if strings.HasPrefix(k, backend.ReservedPrefix) || strings.HasPrefix(k, "xdg:") {
+			return fmt.Errorf("attribute %q is reserved", k)
+		}
+	}
+	return nil
 }
 
 // Submit quarantines a store request, or with policy direct stores it at
@@ -260,6 +293,9 @@ func (m *Manager) Submit(ctx context.Context, req StoreRequest) (*Record, error)
 	}
 	if req.Reason == "" {
 		return nil, errors.New("give a reason: the reviewer needs to know what this is for")
+	}
+	if err := checkAttributes(req.Attributes); err != nil {
+		return nil, err
 	}
 	def, err := m.typeFor(req.Type, req.TypeDef)
 	if err != nil {
@@ -289,16 +325,18 @@ func (m *Manager) Submit(ctx context.Context, req StoreRequest) (*Record, error)
 	}
 	r.ProposedAttrs = r.finalAttrs(r.defaultFinalID(), nil)
 	r.ProposedLookup = fmt.Sprintf("agent-secrets find '#%s'", r.defaultFinalID())
+	// Save the record before quarantining, so that GC in another session
+	// never sees the values without a record and deletes them as orphans.
+	if err := m.save(r); err != nil {
+		return nil, err
+	}
 	for _, k := range secretKeys {
 		label := fmt.Sprintf("agent-secrets pending %s %s", r.ID, k)
-		if err := b.Store(ctx, quarantineRef(r.ID, k), label, req.Values[k], false); err != nil {
+		if err := b.Store(ctx, m.quarantineRef(r.ID, k), label, req.Values[k], false); err != nil {
 			m.dropQuarantine(ctx, r)
+			m.remove(r.ID)
 			return nil, fmt.Errorf("quarantining %s: %w", k, err)
 		}
-	}
-	if err := m.save(r); err != nil {
-		m.dropQuarantine(ctx, r)
-		return nil, err
 	}
 	m.Audit.Record(audit.Event{Session: req.Requester, Action: "store.submit", ID: r.ID, Type: r.Type, Backend: r.Backend, Outcome: "pending", Detail: req.Service})
 	if m.Policy == "direct" {
@@ -343,21 +381,20 @@ func (m *Manager) defineType(ctx context.Context, d *types.Def) error {
 		return err
 	}
 	// Make it usable in this process too.
-	reg, problems, err := types.NewRegistry(nil, append(createdTypes(m.Catalog.Types), def))
-	if err == nil && len(problems) == 0 {
-		m.Catalog.Types = reg
-	}
-	return nil
-}
-
-func createdTypes(r *types.Registry) []types.Def {
-	var out []types.Def
-	for _, d := range r.All() {
-		if d.Origin == types.OriginCreated || d.Origin == types.OriginConfig {
-			out = append(out, *d)
+	var configured, created []types.Def
+	for _, t := range m.Catalog.Types.All() {
+		switch t.Origin {
+		case types.OriginConfig:
+			configured = append(configured, *t)
+		case types.OriginCreated:
+			created = append(created, *t)
 		}
 	}
-	return out
+	reg, problems, err := types.NewRegistry(configured, append(created, def))
+	if err == nil && len(problems) == 0 {
+		m.Catalog.SetTypes(reg)
+	}
+	return nil
 }
 
 // ApproveOptions let the reviewer amend a request.
@@ -375,7 +412,7 @@ func (m *Manager) dropQuarantine(ctx context.Context, r *Record) {
 		return
 	}
 	for _, k := range r.SecretKeys {
-		_ = b.Delete(ctx, quarantineRef(r.ID, k))
+		_ = b.Delete(ctx, m.quarantineRef(r.ID, k))
 	}
 }
 
@@ -420,23 +457,23 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 		return r, m.save(r)
 	}
 
+	if err := checkAttributes(opts.Attributes); err != nil {
+		return nil, err
+	}
 	b, err := m.backend(r.Backend)
 	if err != nil {
 		return nil, err
-	}
-	if r.TypeDef != nil {
-		if _, ok := m.Catalog.Types.Get(r.TypeDef.Name); !ok {
-			if err := m.defineType(ctx, r.TypeDef); err != nil {
-				return nil, fmt.Errorf("defining type %s: %w", r.TypeDef.Name, err)
-			}
-		}
 	}
 	finalID := opts.FinalID
 	if finalID == "" {
 		finalID = r.defaultFinalID()
 	}
-	if e := m.Catalog.Find(finalID); e != nil && !opts.Overwrite {
+	old := m.Catalog.Find(finalID)
+	if old != nil && !opts.Overwrite {
 		return nil, fmt.Errorf("entry %s exists already; pass --overwrite to replace it, or choose another id", finalID)
+	}
+	if old != nil && old.Backend != r.Backend {
+		return nil, fmt.Errorf("entry %s is in backend %s, not %s; choose another id", finalID, old.Backend, r.Backend)
 	}
 	base := r.finalAttrs(finalID, opts.Attributes)
 	refs := map[string]backend.Ref{}
@@ -454,10 +491,30 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 			}
 		}
 	}
+	if r.TypeDef != nil {
+		if _, ok := m.Catalog.Types.Get(r.TypeDef.Name); !ok {
+			if err := m.defineType(ctx, r.TypeDef); err != nil {
+				return nil, fmt.Errorf("defining type %s: %w", r.TypeDef.Name, err)
+			}
+		}
+	}
+	// Without overwrite, a failure part way removes the fields already
+	// stored, so the request can simply be approved again. Replaced items
+	// can't be restored, so with overwrite the error says what happened.
+	var stored []string
+	fail := func(k string, err error) (*Record, error) {
+		if opts.Overwrite {
+			return nil, fmt.Errorf("storing %s: %w (fields already replaced: %s)", k, err, strings.Join(stored, ", "))
+		}
+		for _, done := range stored {
+			_ = b.Delete(ctx, refs[done])
+		}
+		return nil, fmt.Errorf("storing %s: %w (nothing was stored)", k, err)
+	}
 	for _, k := range r.SecretKeys {
-		v, err := b.Get(ctx, quarantineRef(r.ID, k))
+		v, err := b.Get(ctx, m.quarantineRef(r.ID, k))
 		if err != nil {
-			return nil, fmt.Errorf("reading quarantined %s: %w", k, err)
+			return fail(k, fmt.Errorf("reading the quarantined value: %w", err))
 		}
 		label := fmt.Sprintf("%s (%s)", finalID, k)
 		if r.Description != "" {
@@ -474,7 +531,21 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 		}
 		v.Wipe()
 		if err != nil {
-			return nil, fmt.Errorf("storing %s: %w", k, err)
+			return fail(k, err)
+		}
+		stored = append(stored, k)
+	}
+	// Overwriting an entry made of other items (a rule-discovered one, say)
+	// replaces it: remove its items that weren't just overwritten, so the id
+	// doesn't end up on two secrets.
+	if old != nil && opts.Overwrite {
+		for _, fs := range old.Fields {
+			if len(fs.Ref) == 0 || isOneOf(fs.Ref, refs) {
+				continue
+			}
+			if err := b.Delete(ctx, fs.Ref); err != nil && !errors.Is(err, backend.ErrNotFound) {
+				return nil, fmt.Errorf("stored, but removing the replaced entry's item failed: %w", err)
+			}
 		}
 	}
 	m.dropQuarantine(ctx, r)
@@ -484,6 +555,15 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 	r.Usage = fmt.Sprintf("agent-secrets exec '#%s' -- <command>   (or find_secret with id %s)", finalID, finalID)
 	m.Audit.Record(audit.Event{Session: reviewer, Action: "store.approve", ID: r.ID, Entry: finalID, Type: r.Type, Backend: r.Backend, Outcome: "approved"})
 	return r, m.save(r)
+}
+
+func isOneOf(ref backend.Ref, refs map[string]backend.Ref) bool {
+	for _, r := range refs {
+		if len(r) == len(ref) && backend.Matches(ref, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Record) defaultFinalID() string {
@@ -568,7 +648,7 @@ func (m *Manager) GC(ctx context.Context) (expired, removed int, err error) {
 		}
 		for _, it := range items {
 			id := it.Attrs[backend.AttrPending]
-			if it.Attrs[backend.AttrKind] == backend.KindPending && id != "" {
+			if it.Attrs[backend.AttrKind] == backend.KindPending && id != "" && it.Attrs[backend.AttrOwner] == m.owner() {
 				if r, ok := findRec(recs, id); !ok || r.Status != StatusPending {
 					_ = b.Delete(ctx, it.Attrs)
 					m.Audit.Record(audit.Event{Action: "quarantine.cleanup", ID: id, Backend: name, Outcome: "deleted"})

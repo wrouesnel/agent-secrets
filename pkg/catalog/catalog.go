@@ -65,6 +65,7 @@ type Catalog struct {
 
 	supported map[string]bool
 	pinned    map[string]bool
+	duplicate map[string]string
 }
 
 // Build enumerates the backends and applies the configuration.
@@ -171,14 +172,29 @@ func (c *Catalog) add(e *Entry) {
 		c.Problems = append(c.Problems, fmt.Sprintf("entry %s has unknown type %q; listing it as opaque", e.ID, e.Type))
 		e.Type = types.Opaque
 	}
+	// Two secrets claiming one id are both listed, under numbered ids, but
+	// neither can be used by id: which one got the bare id would depend on
+	// enumeration order, so an id could silently switch secrets.
 	base := e.ID
-	for n := 2; c.Find(e.ID) != nil; n++ {
-		e.ID = fmt.Sprintf("%s-%d", base, n)
-	}
-	if e.ID != base {
-		c.Problems = append(c.Problems, fmt.Sprintf("duplicate entry id %s; renamed one to %s", base, e.ID))
+	if first := c.Find(base); first != nil {
+		if c.duplicate == nil {
+			c.duplicate = map[string]string{}
+		}
+		for n := 2; c.Find(e.ID) != nil; n++ {
+			e.ID = fmt.Sprintf("%s-%d", base, n)
+		}
+		c.duplicate[base] = base
+		c.duplicate[e.ID] = base
+		c.Problems = append(c.Problems, fmt.Sprintf("duplicate entry id %s: listed again as %s; give each a distinct id", base, e.ID))
 	}
 	c.Entries = append(c.Entries, e)
+}
+
+// DuplicateOf returns the id that more than one entry claims, if id is
+// one of them.
+func (c *Catalog) DuplicateOf(id string) (string, bool) {
+	base, ok := c.duplicate[id]
+	return base, ok
 }
 
 // Find returns the entry with this id.
