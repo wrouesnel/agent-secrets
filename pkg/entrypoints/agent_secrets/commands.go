@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -26,6 +25,9 @@ import (
 	"github.com/wrouesnel/agent-secrets/pkg/triage"
 	"github.com/wrouesnel/agent-secrets/pkg/types"
 	"github.com/wrouesnel/agent-secrets/version"
+
+	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
 )
 
 // ExitCode is returned by a command to exit with that code and no message.
@@ -43,6 +45,9 @@ type App struct {
 	StdIn       io.Reader
 	// Backends overrides the configured backends (tests).
 	Backends map[string]backend.Backend
+	// Fs is where files named on the command line are read from; nil means
+	// the OS filesystem.
+	Fs afero.Fs
 
 	b *broker.Broker
 }
@@ -300,7 +305,7 @@ func (c *StoreCmd) Run(ctx context.Context, a *App) error {
 	var def *types.Def
 	if c.TypeDef != "" {
 		def = &types.Def{}
-		if err := readYAML(c.TypeDef, def); err != nil {
+		if err := a.readYAML(c.TypeDef, def); err != nil {
 			return err
 		}
 	}
@@ -345,8 +350,12 @@ func (c *StoreCmd) Run(ctx context.Context, a *App) error {
 	return a.json(res)
 }
 
-func readYAML(path string, v any) error {
-	data, err := os.ReadFile(path)
+func (a *App) readYAML(path string, v any) error {
+	fs := a.Fs
+	if fs == nil {
+		fs = afero.NewOsFs()
+	}
+	data, err := pathlib.NewPath(path, pathlib.PathWithAfero(fs)).ReadFile()
 	if err != nil {
 		return err
 	}
@@ -402,7 +411,7 @@ func (c *TypesDefineCmd) Run(ctx context.Context, a *App) error {
 		return err
 	}
 	var def types.Def
-	if err := readYAML(c.File, &def); err != nil {
+	if err := a.readYAML(c.File, &def); err != nil {
 		return err
 	}
 	res, err := b.DefineType(ctx, def, c.Reason)

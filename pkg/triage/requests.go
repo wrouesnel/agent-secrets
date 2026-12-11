@@ -5,8 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
+
+	"github.com/chigopher/pathlib"
 
 	"github.com/wrouesnel/agent-secrets/pkg/channel"
 )
@@ -21,11 +22,11 @@ type RequestRecord struct {
 	Results []channel.Result `json:"results,omitempty"`
 }
 
-func (m *Manager) requestPath(id string) (string, error) {
+func (m *Manager) requestPath(id string) (*pathlib.Path, error) {
 	if !idRe.MatchString(id) || id[0] != 'r' {
-		return "", fmt.Errorf("invalid request id %q", id)
+		return nil, fmt.Errorf("invalid request id %q", id)
 	}
-	return filepath.Join(m.Dir, "requests", id+".json"), nil
+	return m.dir("requests", id+".json"), nil
 }
 
 // NewRequestID returns a fresh request id.
@@ -37,14 +38,11 @@ func (m *Manager) SaveRequest(r *RequestRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, data, 0o600)
+	return writeAtomic(p, data)
 }
 
 // GetRequest loads a request record.
@@ -53,7 +51,7 @@ func (m *Manager) GetRequest(id string) (*RequestRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p)
+	data, err := p.ReadFile()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("no request %s", id)
 	}

@@ -119,7 +119,7 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	logger.Debug("Loaded configuration", zap.Strings("files", loaded))
 
 	// Remove file-recipe directories that a killed process left behind.
-	if n := recipe.SweepStale(); n > 0 {
+	if n := recipe.SweepStale(sigCtx, afero.NewOsFs()); n > 0 {
 		logger.Info("Removed stale temporary directories", zap.Int("count", n))
 	}
 

@@ -78,6 +78,9 @@ func New(name string, cfg config.ChannelConfig) (Channel, error) {
 	case "delegate":
 		return &Delegate{name: name, cfg: cfg}, nil
 	case "exec":
+		if len(cfg.Command) == 0 {
+			return nil, fmt.Errorf("channel %s: exec needs a command", name)
+		}
 		return &Exec{name: name, cfg: cfg}, nil
 	default:
 		return nil, fmt.Errorf("channel %s: unknown kind %q", name, cfg.Kind)

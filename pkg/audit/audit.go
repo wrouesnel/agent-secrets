@@ -5,9 +5,12 @@ package audit
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
+	"go.uber.org/zap"
 )
 
 // Event is one audited action.
@@ -29,15 +32,21 @@ type Event struct {
 
 // Log is an append-only JSONL file.
 type Log struct {
-	mu   sync.Mutex
-	path string
+	mu     sync.Mutex
+	path   *pathlib.Path
+	warned bool
 }
 
-// New returns a log at dir/audit.jsonl.
-func New(dir string) *Log { return &Log{path: filepath.Join(dir, "audit.jsonl")} }
+// New returns a log at dir/audit.jsonl on fs.
+func New(fs afero.Fs, dir string) *Log {
+	return &Log{path: pathlib.NewPath(dir, pathlib.PathWithAfero(fs)).Join("audit.jsonl")}
+}
 
-// Record appends an event; failures to write are ignored, so auditing never
-// blocks use.
+// Path is the log file's path.
+func (l *Log) Path() string { return l.path.String() }
+
+// Record appends an event. A failure to write is logged once and otherwise
+// ignored, so auditing never blocks use.
 func (l *Log) Record(ev Event) {
 	if l == nil {
 		return
@@ -51,11 +60,23 @@ func (l *Log) Record(ev Event) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = os.MkdirAll(filepath.Dir(l.path), 0o700)
-	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
+	if err := l.append(append(data, '\n')); err != nil && !l.warned {
+		l.warned = true
+		zap.L().Warn("Could not write the audit log", zap.String("path", l.path.String()), zap.Error(err))
 	}
-	defer f.Close()
-	_, _ = f.Write(append(data, '\n'))
+}
+
+func (l *Log) append(line []byte) error {
+	if err := l.path.Parent().MkdirAllMode(0o700); err != nil {
+		return err
+	}
+	f, err := l.path.OpenFileMode(os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(line)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
 }

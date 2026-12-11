@@ -17,6 +17,10 @@ import (
 	"github.com/wrouesnel/agent-secrets/pkg/secret"
 	"github.com/wrouesnel/agent-secrets/pkg/triage"
 	"github.com/wrouesnel/agent-secrets/pkg/types"
+
+	logutil "github.com/wrouesnel/go.logutil"
+	"github.com/yuseferi/zax/v2"
+	"go.uber.org/zap"
 )
 
 // Instructions tell agents to look here before asking anyone for a secret.
@@ -43,7 +47,7 @@ func New(b *broker.Broker, triageRole bool) *Server {
 // with runs fn with a fresh catalog and the caller's identity. Each call
 // gets its own copy of the broker, and the lock covers only the refresh, so
 // a long-running command or request doesn't hold up other calls.
-func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(b *broker.Broker) (any, error)) (*mcp.CallToolResult, any, error) {
+func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(ctx context.Context, b *broker.Broker) (any, error)) (*mcp.CallToolResult, any, error) {
 	client := ""
 	if req != nil && req.Session != nil {
 		if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
@@ -53,13 +57,19 @@ func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(b *
 	s.mu.Lock()
 	b := *s.b
 	b.Session = identity.Who(b.Cfg.IdentityEnv, client)
+	fields := []zap.Field{zap.String("session", b.Session)}
+	if req != nil && req.Params != nil {
+		fields = append(fields, zap.String("tool", req.Params.Name))
+	}
+	ctx = zax.Set(ctx, fields)
 	err := b.Refresh(ctx)
 	s.mu.Unlock()
 	if err != nil {
 		return nil, nil, err
 	}
-	out, err := fn(&b)
+	out, err := fn(ctx, &b)
 	if err != nil {
+		logutil.FromCtx(ctx).Debug("Tool call failed", zap.Error(err))
 		return nil, nil, err
 	}
 	return nil, out, nil
@@ -160,21 +170,21 @@ func (s *Server) MCP(version string) *mcp.Server {
 
 	mcp.AddTool(srv, tool("list_secrets", "List the secrets available here: id, type, service, description and how they can be used. Never returns values."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				return map[string]any{"entries": b.List(in.Type, in.Service, in.Query), "problems": b.Catalog.Problems}, nil
 			})
 		})
 
 	mcp.AddTool(srv, tool("capabilities", "Describe this environment: supported types and their fallback chains, backends, recipes, request channels and the store policy."),
 		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) { return b.Capabilities(), nil })
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) { return b.Capabilities(), nil })
 		})
 
 	mcp.AddTool(srv, tool("list_types", "List all secret types: built-in, configured and created ones, with fields, fallbacks and recipes."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in struct {
 			Query string `json:"query,omitempty"`
 		}) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				var out []*types.Def
 				for _, d := range b.Catalog.Types.All() {
 					if in.Query == "" || containsFold(d.Name+" "+d.Description, in.Query) {
@@ -187,12 +197,12 @@ func (s *Server) MCP(version string) *mcp.Server {
 
 	mcp.AddTool(srv, tool("find_secret", "Find the secret for a type and service, falling back to more generic types if needed. Returns the entry, the type actually issued, and ready-to-run ways to use it. Never returns values. Call this before asking anyone for a credential."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in queryIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) { return b.Find(in.query()) })
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) { return b.Find(in.query()) })
 		})
 
 	mcp.AddTool(srv, tool("run_with_secret", "Run one command (argv, no shell) with a secret delivered by a recipe, and return its exit code and output, with the secret's value scrubbed from the output. Prefer the agent-secrets exec command from find_secret when you have a shell."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				return b.ExecCapture(ctx, in.query(), in.Argv,
 					recipe.Options{Recipe: in.Recipe, Env: in.Env, StdinField: in.StdinField}, in.Cwd, time.Duration(in.TimeoutSeconds)*time.Second)
 			})
@@ -200,7 +210,7 @@ func (s *Server) MCP(version string) *mcp.Server {
 
 	mcp.AddTool(srv, tool("get_secret_value", "Return a secret's raw value. Only works where this environment allows it for that secret; otherwise the error names the recipes to use instead. The value ends up in your context and transcript, so prefer recipes."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in valueIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				v, r, err := b.Value(ctx, in.query(), in.Field)
 				if err != nil {
 					return nil, err
@@ -212,7 +222,7 @@ func (s *Server) MCP(version string) *mcp.Server {
 
 	mcp.AddTool(srv, tool("request_secret", "Ask for a secret that isn't stored here, through this environment's channels (a person, or an agent that manages secrets). Use this instead of asking the user in chat. Follow the result: a 'delegated' result gives you a message to send and whom to send it to."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in requestIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				return b.RequestSecret(ctx, broker.SecretRequest{Type: in.Type, Service: in.Service, Reason: in.Reason,
 					Use: in.Use, Account: in.Account, Scopes: in.Scopes, ProposedID: in.ProposedID})
 			})
@@ -220,12 +230,12 @@ func (s *Server) MCP(version string) *mcp.Server {
 
 	mcp.AddTool(srv, tool("request_status", "Check a secret request (r-...), or a pending store or type definition (p-..., t-...). A request shows 'fulfilled', with how to use the secret, once it exists."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) { return b.Status(ctx, in.ID) })
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) { return b.Status(ctx, in.ID) })
 		})
 
 	mcp.AddTool(srv, tool("store_secret", "Propose storing a secret, such as a token you generated. It is quarantined and reviewed before it becomes available; the result says who reviews it and may give you a message to send them. The CLI (agent-secrets store, reading the value from stdin) keeps the value out of your context."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in storeIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				vals := secret.Fields{}
 				for k, v := range in.Fields {
 					vals[k] = secret.FromString(v)
@@ -238,13 +248,15 @@ func (s *Server) MCP(version string) *mcp.Server {
 
 	mcp.AddTool(srv, tool("define_type", "Create a new secret type when none fits. Names need a domain-style prefix (example.com/thing). Fallbacks may only name existing, more generic types, with a projection of their fields. Depending on policy it is created at once or reviewed first."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in defineIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(b *broker.Broker) (any, error) { return b.DefineType(ctx, in.Definition, in.Reason) })
+			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
+				return b.DefineType(ctx, in.Definition, in.Reason)
+			})
 		})
 
 	if s.triage {
 		mcp.AddTool(srv, tool("triage_list", "List store and type requests waiting for review."),
 			func(ctx context.Context, req *mcp.CallToolRequest, in triageListIn) (*mcp.CallToolResult, any, error) {
-				return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 					status := in.Status
 					switch status {
 					case "":
@@ -258,20 +270,20 @@ func (s *Server) MCP(version string) *mcp.Server {
 			})
 		mcp.AddTool(srv, tool("triage_approve", "Approve a pending store or type. Refuses the requester's own requests, and existing entries unless overwrite is set. Returns how to use it, never the value."),
 			func(ctx context.Context, req *mcp.CallToolRequest, in approveIn) (*mcp.CallToolResult, any, error) {
-				return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 					return b.Triage.Approve(ctx, in.ID, b.Session, triage.ApproveOptions{FinalID: in.FinalID, Attributes: in.Attributes, Overwrite: in.Overwrite})
 				})
 			})
 		mcp.AddTool(srv, tool("triage_verify", "Check a pending value against its service without seeing it: run a command with the value in an env var and get only the exit code."),
 			func(ctx context.Context, req *mcp.CallToolRequest, in verifyIn) (*mcp.CallToolResult, any, error) {
-				return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 					code, err := b.Triage.Verify(ctx, in.ID, b.Session, in.Env, in.Argv, time.Duration(in.TimeoutSeconds)*time.Second)
 					return map[string]any{"id": in.ID, "exit_code": code}, err
 				})
 			})
 		mcp.AddTool(srv, tool("triage_reject", "Reject a pending store or type; its quarantined value is deleted."),
 			func(ctx context.Context, req *mcp.CallToolRequest, in rejectIn) (*mcp.CallToolResult, any, error) {
-				return s.with(ctx, req, func(b *broker.Broker) (any, error) {
+				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 					if in.Reason == "" {
 						return nil, fmt.Errorf("give a reason")
 					}

@@ -3,6 +3,8 @@ package recipe
 import (
 	"context"
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 
 func TestScrubForms(t *testing.T) {
 	d := def("username-password")
-	p, err := Prepare(d, secret.Fields{"username": secret.FromString("alice"), "password": secret.FromString("p@ss word/1\n")}, Options{})
+	p, err := Prepare(osFs, d, secret.Fields{"username": secret.FromString("alice"), "password": secret.FromString("p@ss word/1\n")}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +43,7 @@ func TestScrubDecodedAndOverlapping(t *testing.T) {
 		"key":   {Secret: true, Encoding: "base64"},
 		"short": {Secret: true},
 	}}
-	p, err := Prepare(d, secret.Fields{
+	p, err := Prepare(osFs, d, secret.Fields{
 		"key":   secret.FromString(base64.StdEncoding.EncodeToString([]byte("hello world"))),
 		"short": secret.FromString("hello"),
 	}, Options{})
@@ -80,12 +82,56 @@ func TestRunSignalExitCode(t *testing.T) {
 }
 
 func TestBadEnvNameAndFileName(t *testing.T) {
-	if _, err := Prepare(def("api-token"), secret.Fields{"token": secret.FromString("abcdef")}, Options{Env: map[string]string{"A=B": "token"}}); err == nil {
+	if _, err := Prepare(osFs, def("api-token"), secret.Fields{"token": secret.FromString("abcdef")}, Options{Env: map[string]string{"A=B": "token"}}); err == nil {
 		t.Error("invalid variable name accepted")
 	}
 	for in, want := range map[string]string{"..": "field..", "": "field", "a/b": "a_b", "cert": "cert"} {
 		if got := fileName(in); got != want {
 			t.Errorf("fileName(%q) = %q", in, got)
+		}
+	}
+}
+
+func TestSweepStaleRemovesOnlyDeadOwners(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", base)
+	if got := TempBase(osFs); got != base {
+		t.Fatalf("TempBase = %q, want %q", got, base)
+	}
+	// A pid far above any pid_max is never alive.
+	dead := filepath.Join(base, tempDirPrefix+"999999999-123")
+	mine := filepath.Join(base, tempPrefix()+"456")
+	other := filepath.Join(base, "unrelated-999999999-1")
+	for _, d := range []string{dead, mine, other} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := SweepStale(context.Background(), osFs); n != 1 {
+		t.Errorf("removed %d, want 1", n)
+	}
+	if _, err := os.Stat(dead); !os.IsNotExist(err) {
+		t.Error("dead process's directory left behind")
+	}
+	for _, d := range []string{mine, other} {
+		if _, err := os.Stat(d); err != nil {
+			t.Errorf("%s removed: %v", filepath.Base(d), err)
+		}
+	}
+}
+
+func TestFileRecipeUsesRuntimeDir(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", base)
+	p, err := Prepare(osFs, def("api-token"), secret.Fields{"token": secret.FromString("abcdef")}, Options{Recipe: File})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Cleanup()
+	for _, kv := range p.Env {
+		_, path, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(path, base+string(filepath.Separator)+tempPrefix()) {
+			t.Errorf("file %q not in a per-process directory under %q", path, base)
 		}
 	}
 }

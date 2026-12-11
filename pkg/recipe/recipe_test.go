@@ -5,9 +5,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/afero"
+
 	"github.com/wrouesnel/agent-secrets/pkg/secret"
 	"github.com/wrouesnel/agent-secrets/pkg/types"
 )
+
+// osFs backs the file recipe in tests, as it does in use: the child reads
+// the files by path.
+var osFs = afero.NewOsFs()
 
 func def(name string) *types.Def {
 	for _, d := range types.Builtins() {
@@ -19,7 +25,7 @@ func def(name string) *types.Def {
 }
 
 func TestEnvAndScrub(t *testing.T) {
-	p, err := Prepare(def("github-pat"), secret.Fields{"token": secret.FromString("ghp_abcdef"), "username": secret.FromString("alice")}, Options{})
+	p, err := Prepare(osFs, def("github-pat"), secret.Fields{"token": secret.FromString("ghp_abcdef"), "username": secret.FromString("alice")}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +40,7 @@ func TestEnvAndScrub(t *testing.T) {
 }
 
 func TestOptionalFieldsOmitted(t *testing.T) {
-	p, err := Prepare(def("aws-access-key"), secret.Fields{"access-key-id": secret.FromString("AKIA"), "secret-access-key": secret.FromString("sk")}, Options{})
+	p, err := Prepare(osFs, def("aws-access-key"), secret.Fields{"access-key-id": secret.FromString("AKIA"), "secret-access-key": secret.FromString("sk")}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +54,7 @@ func TestOptionalFieldsOmitted(t *testing.T) {
 
 func TestFileRecipeDecodesBase64(t *testing.T) {
 	d := &types.Def{Name: "example.com/cert", Fields: map[string]types.Field{"pem": {Secret: true, Encoding: "base64"}}}
-	p, err := Prepare(d, secret.Fields{"pem": secret.FromString("aGVsbG8=")}, Options{Recipe: File})
+	p, err := Prepare(osFs, d, secret.Fields{"pem": secret.FromString("aGVsbG8=")}, Options{Recipe: File})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +79,7 @@ func TestFileRecipeDecodesBase64(t *testing.T) {
 }
 
 func TestOpaqueAndOverrides(t *testing.T) {
-	p, err := Prepare(def("opaque"), secret.Fields{"cert-b64": secret.FromString("Y2VydA==")}, Options{Env: map[string]string{"CERT": "cert-b64"}})
+	p, err := Prepare(osFs, def("opaque"), secret.Fields{"cert-b64": secret.FromString("Y2VydA==")}, Options{Env: map[string]string{"CERT": "cert-b64"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +87,7 @@ func TestOpaqueAndOverrides(t *testing.T) {
 	if !contains(p.Env, "SECRET_CERT_B64=Y2VydA==") || !contains(p.Env, "CERT=Y2VydA==") {
 		t.Fatal(p.Vars)
 	}
-	if _, err := Prepare(def("opaque"), secret.Fields{"a": secret.FromString("x")}, Options{Env: map[string]string{"X": "missing"}}); err == nil {
+	if _, err := Prepare(osFs, def("opaque"), secret.Fields{"a": secret.FromString("x")}, Options{Env: map[string]string{"X": "missing"}}); err == nil {
 		t.Fatal("override naming a missing field was accepted")
 	}
 }

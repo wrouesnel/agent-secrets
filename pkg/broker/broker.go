@@ -12,6 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/afero"
+	logutil "github.com/wrouesnel/go.logutil"
+	"go.uber.org/zap"
+
 	"github.com/wrouesnel/agent-secrets/pkg/audit"
 	"github.com/wrouesnel/agent-secrets/pkg/backend"
 	"github.com/wrouesnel/agent-secrets/pkg/catalog"
@@ -32,6 +36,9 @@ type Broker struct {
 	Triage   *triage.Manager
 	Audit    *audit.Log
 	Channels map[string]channel.Channel
+	// Fs holds the state directory and the file recipe's temporary files.
+	// The files are read by child processes, so it must be backed by the OS.
+	Fs afero.Fs
 	// Session identifies the caller (see package identity).
 	Session string
 	// Self is how to invoke this program in usage examples.
@@ -62,7 +69,8 @@ func Open(ctx context.Context, cfg *config.Config, backends map[string]backend.B
 			return nil, err
 		}
 	}
-	b := &Broker{Cfg: cfg, Backends: backends, Audit: audit.New(cfg.StateDir), Channels: map[string]channel.Channel{},
+	fs := afero.NewOsFs()
+	b := &Broker{Cfg: cfg, Backends: backends, Fs: fs, Audit: audit.New(fs, cfg.StateDir), Channels: map[string]channel.Channel{},
 		Session: session, Self: "agent-secrets"}
 	for name, cc := range cfg.Channels {
 		ch, err := channel.New(name, cc)
@@ -86,19 +94,34 @@ func (b *Broker) Refresh(ctx context.Context) error {
 	}
 	b.Catalog = cat
 	b.Triage = &triage.Manager{
-		Dir: b.Cfg.StateDir, Policy: b.Cfg.Store.Policy, TypePolicy: b.Cfg.Types.Create,
+		Fs: b.Fs, Dir: b.Cfg.StateDir, Policy: b.Cfg.Store.Policy, TypePolicy: b.Cfg.Types.Create,
 		StoreBackend: b.Cfg.Store.Backend, TypeBackend: b.Cfg.Types.Backend,
 		TTL: time.Duration(b.Cfg.Store.QuarantineTTL), Catalog: cat, Audit: b.Audit,
 	}
-	_, _, _ = b.Triage.GC(ctx)
+	if expired, removed, err := b.Triage.GC(ctx); err != nil {
+		logutil.FromCtx(ctx).Warn("Triage clean-up failed", zap.Error(err))
+	} else if expired+removed > 0 {
+		logutil.FromCtx(ctx).Debug("Triage clean-up", zap.Int("expired", expired), zap.Int("removed", removed))
+	}
 	return nil
+}
+
+// refreshAfterChange reloads the catalog after a store or new type. The
+// change itself has already succeeded, so a failure here is only logged:
+// the next call refreshes again.
+func (b *Broker) refreshAfterChange(ctx context.Context) {
+	if err := b.Refresh(ctx); err != nil {
+		logutil.FromCtx(ctx).Warn("Could not reload the catalog after a change", zap.Error(err))
+	}
 }
 
 // Close releases backend connections.
 func (b *Broker) Close() {
 	for _, be := range b.Backends {
 		if c, ok := be.(io.Closer); ok {
-			_ = c.Close()
+			if err := c.Close(); err != nil {
+				zap.L().Debug("Closing backend", zap.Error(err))
+			}
 		}
 	}
 }
@@ -317,7 +340,7 @@ func (b *Broker) Prepare(ctx context.Context, q catalog.Query, opts recipe.Optio
 	}
 	defer vals.Wipe()
 	def, _ := b.Catalog.Types.Get(r.Issued)
-	p, err := recipe.Prepare(def, vals, opts)
+	p, err := recipe.Prepare(b.Fs, def, vals, opts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -529,7 +552,7 @@ func (b *Broker) RequestSecret(ctx context.Context, req SecretRequest) (*triage.
 		return rec, err
 	}
 	if rec.Status == channel.StatusStored {
-		_ = b.Refresh(ctx)
+		b.refreshAfterChange(ctx)
 	}
 	return rec, nil
 }
@@ -545,7 +568,9 @@ func (b *Broker) Status(ctx context.Context, id string) (any, error) {
 		}
 		if r, err := b.Catalog.Resolve(catalog.Query{Type: rec.Type, Service: rec.Service, Account: rec.Account}); err == nil && r.Issued == rec.Type {
 			rec.Status = "fulfilled"
-			_ = b.Triage.SaveRequest(rec)
+			if err := b.Triage.SaveRequest(rec); err != nil {
+				logutil.FromCtx(ctx).Warn("Could not update the request record", zap.String("id", id), zap.Error(err))
+			}
 			find, _ := b.Find(catalog.Query{Type: rec.Type, ID: r.Entry.ID})
 			return map[string]any{"request": rec, "found": find}, nil
 		}
@@ -571,7 +596,7 @@ func (b *Broker) Store(ctx context.Context, req triage.StoreRequest) (*StoreResu
 	if rec.Status == triage.StatusPending {
 		res.Reviewer = b.notifyReviewer(ctx, rec)
 	} else {
-		_ = b.Refresh(ctx)
+		b.refreshAfterChange(ctx)
 	}
 	return res, nil
 }
@@ -586,7 +611,7 @@ func (b *Broker) DefineType(ctx context.Context, def types.Def, reason string) (
 	if rec.Status == triage.StatusPending {
 		res.Reviewer = b.notifyReviewer(ctx, rec)
 	} else {
-		_ = b.Refresh(ctx)
+		b.refreshAfterChange(ctx)
 	}
 	return res, nil
 }

@@ -19,6 +19,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
+	logutil "github.com/wrouesnel/go.logutil"
+	"go.uber.org/zap"
+
 	"github.com/wrouesnel/agent-secrets/pkg/audit"
 	"github.com/wrouesnel/agent-secrets/pkg/backend"
 	"github.com/wrouesnel/agent-secrets/pkg/catalog"
@@ -74,6 +79,8 @@ type Record struct {
 
 // Manager runs triage for one environment.
 type Manager struct {
+	// Fs holds the state directory; nil means the OS filesystem.
+	Fs           afero.Fs
 	Dir          string
 	Policy       string // triage, deny or direct
 	TypePolicy   string // allow, triage or deny
@@ -92,7 +99,29 @@ func (m *Manager) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (m *Manager) pendingDir() string { return filepath.Join(m.Dir, "pending") }
+// dir returns a path under the state directory.
+func (m *Manager) dir(elems ...string) *pathlib.Path {
+	fs := m.Fs
+	if fs == nil {
+		fs = afero.NewOsFs()
+	}
+	return pathlib.NewPath(m.Dir, pathlib.PathWithAfero(fs)).Join(elems...)
+}
+
+func (m *Manager) pendingDir() *pathlib.Path { return m.dir("pending") }
+
+// writeAtomic writes data (0600) through a temporary file and a rename, so a
+// reader never sees half a record.
+func writeAtomic(p *pathlib.Path, data []byte) error {
+	if err := p.Parent().MkdirAllMode(0o700); err != nil {
+		return err
+	}
+	tmp := pathlib.NewPath(p.String()+".tmp", pathlib.PathWithAfero(p.Fs()))
+	if err := tmp.WriteFileMode(data, 0o600); err != nil {
+		return err
+	}
+	return tmp.Rename(p)
+}
 
 func newID(prefix string) string {
 	b := make([]byte, 5)
@@ -102,24 +131,27 @@ func newID(prefix string) string {
 
 var idRe = regexp.MustCompile(`^[a-z]-[0-9a-f]{10}$`)
 
-func (m *Manager) path(id string) (string, error) {
+func (m *Manager) path(id string) (*pathlib.Path, error) {
 	if !idRe.MatchString(id) {
-		return "", fmt.Errorf("invalid id %q", id)
+		return nil, fmt.Errorf("invalid id %q", id)
 	}
-	return filepath.Join(m.pendingDir(), id+".json"), nil
+	return m.pendingDir().Join(id + ".json"), nil
 }
 
 // remove deletes a record.
-func (m *Manager) remove(id string) {
-	if p, err := m.path(id); err == nil {
-		_ = os.Remove(p)
+func (m *Manager) remove(ctx context.Context, id string) error {
+	p, err := m.path(id)
+	if err != nil {
+		return err
 	}
+	if err := p.Remove(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logutil.FromCtx(ctx).Warn("Could not remove a triage record", zap.String("id", id), zap.Error(err))
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) save(r *Record) error {
-	if err := os.MkdirAll(m.pendingDir(), 0o700); err != nil {
-		return err
-	}
 	p, err := m.path(r.ID)
 	if err != nil {
 		return err
@@ -128,11 +160,7 @@ func (m *Manager) save(r *Record) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writeAtomic(p, data)
 }
 
 // Get loads a record.
@@ -141,7 +169,7 @@ func (m *Manager) Get(id string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p)
+	data, err := p.ReadFile()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("no triage record %s", id)
 	}
@@ -154,7 +182,7 @@ func (m *Manager) Get(id string) (*Record, error) {
 
 // List returns records, newest first; status "" means all.
 func (m *Manager) List(status string) ([]*Record, error) {
-	entries, err := os.ReadDir(m.pendingDir())
+	entries, err := m.pendingDir().ReadDir()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -334,7 +362,7 @@ func (m *Manager) Submit(ctx context.Context, req StoreRequest) (*Record, error)
 		label := fmt.Sprintf("agent-secrets pending %s %s", r.ID, k)
 		if err := b.Store(ctx, m.quarantineRef(r.ID, k), label, req.Values[k], false); err != nil {
 			m.dropQuarantine(ctx, r)
-			m.remove(r.ID)
+			_ = m.remove(ctx, r.ID)
 			return nil, fmt.Errorf("quarantining %s: %w", k, err)
 		}
 	}
@@ -412,7 +440,9 @@ func (m *Manager) dropQuarantine(ctx context.Context, r *Record) {
 		return
 	}
 	for _, k := range r.SecretKeys {
-		_ = b.Delete(ctx, m.quarantineRef(r.ID, k))
+		if err := b.Delete(ctx, m.quarantineRef(r.ID, k)); err != nil && !errors.Is(err, backend.ErrNotFound) {
+			logutil.FromCtx(ctx).Warn("Could not delete a quarantined value", zap.String("id", r.ID), zap.String("field", k), zap.Error(err))
+		}
 	}
 }
 
@@ -507,7 +537,10 @@ func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts Approve
 			return nil, fmt.Errorf("storing %s: %w (fields already replaced: %s)", k, err, strings.Join(stored, ", "))
 		}
 		for _, done := range stored {
-			_ = b.Delete(ctx, refs[done])
+			if derr := b.Delete(ctx, refs[done]); derr != nil {
+				logutil.FromCtx(ctx).Warn("Could not roll back a stored field", zap.String("id", r.ID), zap.String("field", done), zap.Error(derr))
+				return nil, fmt.Errorf("storing %s: %w (and could not remove field %s already stored: %v)", k, err, done, derr)
+			}
 		}
 		return nil, fmt.Errorf("storing %s: %w (nothing was stored)", k, err)
 	}
@@ -632,8 +665,7 @@ func (m *Manager) GC(ctx context.Context) (expired, removed int, err error) {
 			m.Audit.Record(audit.Event{Action: r.Kind + ".expire", ID: r.ID, Type: r.Type, Outcome: "expired"})
 			expired++
 		case r.Status != StatusPending && age > m.TTL:
-			p, _ := m.path(r.ID)
-			if os.Remove(p) == nil {
+			if m.remove(ctx, r.ID) == nil {
 				removed++
 			}
 		}
@@ -644,13 +676,17 @@ func (m *Manager) GC(ctx context.Context) (expired, removed int, err error) {
 		}
 		items, err := b.Enumerate(ctx)
 		if err != nil {
+			logutil.FromCtx(ctx).Debug("Could not list a backend for quarantine clean-up", zap.String("backend", name), zap.Error(err))
 			continue
 		}
 		for _, it := range items {
 			id := it.Attrs[backend.AttrPending]
 			if it.Attrs[backend.AttrKind] == backend.KindPending && id != "" && it.Attrs[backend.AttrOwner] == m.owner() {
 				if r, ok := findRec(recs, id); !ok || r.Status != StatusPending {
-					_ = b.Delete(ctx, it.Attrs)
+					if err := b.Delete(ctx, it.Attrs); err != nil {
+						logutil.FromCtx(ctx).Warn("Could not delete an orphaned quarantined value", zap.String("id", id), zap.Error(err))
+						continue
+					}
 					m.Audit.Record(audit.Event{Action: "quarantine.cleanup", ID: id, Backend: name, Outcome: "deleted"})
 				}
 			}

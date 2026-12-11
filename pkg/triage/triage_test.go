@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
+
 	"github.com/wrouesnel/agent-secrets/pkg/backend"
 	"github.com/wrouesnel/agent-secrets/pkg/catalog"
 	"github.com/wrouesnel/agent-secrets/pkg/config"
@@ -24,7 +27,7 @@ func setup(t *testing.T) (*Manager, *backend.Memory) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Manager{Dir: t.TempDir(), Policy: "triage", TypePolicy: "allow", StoreBackend: "kr", TypeBackend: "kr",
+	return &Manager{Fs: afero.NewMemMapFs(), Dir: "/state", Policy: "triage", TypePolicy: "allow", StoreBackend: "kr", TypeBackend: "kr",
 		TTL: 7 * 24 * time.Hour, Catalog: c}, m
 }
 
@@ -137,5 +140,41 @@ func TestExpiry(t *testing.T) {
 	items, _ := m.Enumerate(ctx)
 	if len(items) != 0 {
 		t.Fatalf("values left: %v", items)
+	}
+}
+
+func TestStateFilesArePrivate(t *testing.T) {
+	mgr, _ := setup(t)
+	rec, err := mgr.Submit(context.Background(), StoreRequest{Type: "api-token", Service: "example.com",
+		Reason: "test", Values: secret.Fields{"token": secret.FromString("tok-123456")}, Requester: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := mgr.path(rec.ID)
+	fi, err := p.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("record mode %v, want 0600", fi.Mode().Perm())
+	}
+	data, _ := p.ReadFile()
+	if strings.Contains(string(data), "tok-123456") {
+		t.Error("value written to the record")
+	}
+	if ok, _ := pathlib.NewPath(p.String()+".tmp", pathlib.PathWithAfero(mgr.Fs)).Exists(); ok {
+		t.Error("temporary file left behind")
+	}
+	rr := &RequestRecord{Status: "pending"}
+	rr.ID = NewRequestID()
+	if err := mgr.SaveRequest(rr); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mgr.GetRequest(rr.ID)
+	if err != nil || got.Status != "pending" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err := mgr.GetRequest("r-../../etc"); err == nil {
+		t.Error("path-like request id accepted")
 	}
 }

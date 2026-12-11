@@ -1,11 +1,16 @@
 package recipe
 
 import (
+	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
+	logutil "github.com/wrouesnel/go.logutil"
+	"go.uber.org/zap"
 
 	"github.com/wrouesnel/agent-secrets/pkg/types"
 )
@@ -13,9 +18,9 @@ import (
 // TempBase is where the file recipe makes its private directories:
 // $XDG_RUNTIME_DIR (a per-user tmpfs on most Linux systems, so files never
 // reach disk) when it is set, otherwise the system temporary directory.
-func TempBase() string {
+func TempBase(fs afero.Fs) string {
 	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
-		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+		if fi, err := fs.Stat(d); err == nil && fi.IsDir() {
 			return d
 		}
 	}
@@ -27,22 +32,24 @@ const tempDirPrefix = "agent-secrets-"
 // tempPrefix names a directory after this process, so SweepStale can tell
 // when its owner has gone.
 func tempPrefix() string {
-	return fmt.Sprintf("%s%d-*", tempDirPrefix, os.Getpid())
+	return fmt.Sprintf("%s%d-", tempDirPrefix, os.Getpid())
 }
 
 // SweepStale removes file-recipe directories left behind by agent-secrets
 // processes that no longer exist, for example ones killed with SIGKILL
 // before they could clean up. It returns how many it removed.
-func SweepStale() int {
-	base := TempBase()
-	entries, err := os.ReadDir(base)
+func SweepStale(ctx context.Context, fs afero.Fs) int {
+	l := logutil.FromCtx(ctx)
+	base := pathlib.NewPath(TempBase(fs), pathlib.PathWithAfero(fs))
+	entries, err := base.ReadDir()
 	if err != nil {
+		l.Debug("Could not list the temporary directory", zap.String("dir", base.String()), zap.Error(err))
 		return 0
 	}
 	removed := 0
-	for _, e := range entries {
-		name := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(name, tempDirPrefix) {
+	for _, path := range entries {
+		name := path.Name()
+		if !strings.HasPrefix(name, tempDirPrefix) {
 			continue
 		}
 		pidStr, _, ok := strings.Cut(strings.TrimPrefix(name, tempDirPrefix), "-")
@@ -50,13 +57,14 @@ func SweepStale() int {
 		if !ok || err != nil || pid <= 0 || processAlive(pid) {
 			continue
 		}
-		path := filepath.Join(base, name)
-		if fi, err := os.Lstat(path); err != nil || !ownedByMe(fi) {
+		if fi, err := path.Lstat(); err != nil || !fi.IsDir() || !ownedByMe(fi) {
 			continue
 		}
-		if os.RemoveAll(path) == nil {
-			removed++
+		if err := path.RemoveAll(); err != nil {
+			l.Warn("Could not remove a stale temporary directory", zap.String("dir", path.String()), zap.Error(err))
+			continue
 		}
+		removed++
 	}
 	return removed
 }

@@ -15,10 +15,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
+	"go.uber.org/zap"
 
 	"github.com/wrouesnel/agent-secrets/pkg/proc"
 	"github.com/wrouesnel/agent-secrets/pkg/secret"
@@ -54,14 +57,16 @@ type Prepared struct {
 	Stdin []byte
 	// secrets are the values to scrub from captured output.
 	secrets [][]byte
-	dir     string
+	dir     *pathlib.Path
 }
 
 // Cleanup removes temporary files and wipes copies of the values.
 func (p *Prepared) Cleanup() {
-	if p.dir != "" {
-		_ = os.RemoveAll(p.dir)
-		p.dir = ""
+	if p.dir != nil {
+		if err := p.dir.RemoveAll(); err != nil {
+			zap.L().Warn("Could not remove the secret's temporary files", zap.String("dir", p.dir.String()), zap.Error(err))
+		}
+		p.dir = nil
 	}
 	for _, s := range p.secrets {
 		for i := range s {
@@ -97,7 +102,9 @@ func expand(tmpl string, vals secret.Fields) (string, bool) {
 
 // Prepare builds the environment, files or stdin for one command. def is the
 // issued type's definition; vals are its field values, already projected.
-func Prepare(def *types.Def, vals secret.Fields, opts Options) (*Prepared, error) {
+// The file recipe writes to fs, which must be backed by the OS, since the
+// child process reads the files by path.
+func Prepare(fs afero.Fs, def *types.Def, vals secret.Fields, opts Options) (*Prepared, error) {
 	if err := checkEnvNames(opts.Env); err != nil {
 		return nil, err
 	}
@@ -109,12 +116,12 @@ func Prepare(def *types.Def, vals secret.Fields, opts Options) (*Prepared, error
 		p.Vars = append(p.Vars, name)
 	}
 	writeFile := func(field string) (string, error) {
-		if p.dir == "" {
-			dir, err := os.MkdirTemp(TempBase(), tempPrefix())
+		if p.dir == nil {
+			dir, err := afero.TempDir(fs, TempBase(fs), tempPrefix())
 			if err != nil {
 				return "", err
 			}
-			p.dir = dir
+			p.dir = pathlib.NewPath(dir, pathlib.PathWithAfero(fs))
 		}
 		v := vals[field]
 		data := v.Bytes()
@@ -125,11 +132,11 @@ func Prepare(def *types.Def, vals secret.Fields, opts Options) (*Prepared, error
 			}
 			data = dec.Bytes()
 		}
-		path := filepath.Join(p.dir, fileName(field))
-		if err := os.WriteFile(path, data, 0o600); err != nil {
+		path := p.dir.Join(fileName(field))
+		if err := path.WriteFileMode(data, 0o600); err != nil {
 			return "", err
 		}
-		return path, nil
+		return path.String(), nil
 	}
 
 	switch opts.Recipe {
