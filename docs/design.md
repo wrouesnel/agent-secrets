@@ -374,10 +374,24 @@ types, backend, recipe, outcome. Never values or command output.
 
 ## Implementation
 
-- Go, one static binary (`agent-secrets`) with subcommands: `mcp` (stdio
-  server), `exec`, `git-credential`, `get`, `store`, `list`, `find`,
-  `check-config`, `triage`. Go gives a single file to install on any host and
-  has the official MCP Go SDK and a native D-Bus library.
+- Go, one static binary (`agent-secrets`, built without CGO) with
+  subcommands: `mcp` (stdio server), `exec`, `git-credential`, `get`, `store`,
+  `list`, `find`, `check-config`, `triage`.
+- Structure follows `github.com/wrouesnel/golang-template`:
+  - `cmd/agent-secrets/main.go` is a stub that calls
+    `pkg/entrypoints/agent_secrets.Entrypoint(ctx, args)`.
+  - The CLI is built with kong (via kongutil), logging with zap and logutil,
+    file access with afero and pathlib, and YAML with `go.yaml.in/yaml/v4`.
+  - The build imports `magebuild` (`go run mage.go binary|test|lint|style`).
+  - One deviation from the template: it loads its config from the working
+    directory by default, but this server must not, so the default comes
+    from the XDG and `/etc` search path above.
+  - Logs always go to stderr, because stdout carries the MCP stdio protocol.
+- Libraries: the official MCP Go SDK (`github.com/modelcontextprotocol/go-sdk`)
+  and `github.com/godbus/dbus/v5` (pure Go) for the Secret Service.
+- Packages: `pkg/types` (taxonomy, projections), `pkg/catalog` (discovery
+  rules, resolution), `pkg/backend` (interface + `libsecret`, `exec`),
+  `pkg/recipe`, `pkg/channel`, `pkg/triage`, `pkg/audit`, `pkg/mcpserver`.
 - Licence: Apache-2.0.
 - Prototype scope: config loading, built-in types and resolution, the
   libsecret backend (enumerate + get + store), `env`/`file`/`git-credential`/
