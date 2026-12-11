@@ -213,7 +213,7 @@ func Load(fs afero.Fs, explicit string) (*Config, []string, error) {
 	cfg := &Config{}
 	var loaded []string
 	for _, p := range paths {
-		path := pathlib.NewPathAfero(p, fs)
+		path := pathlib.NewPath(p, pathlib.PathWithAfero(fs))
 		exists, err := path.Exists()
 		if err != nil {
 			return nil, nil, err

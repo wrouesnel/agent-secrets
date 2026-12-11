@@ -1,6 +1,6 @@
 # agent-secrets: design
 
-Status: agreed; prototype in progress.
+Status: agreed; a prototype is built (see "Prototype status" at the end).
 
 ## Purpose
 
@@ -489,3 +489,24 @@ types, backend, recipe, outcome. Never values or command output.
 3. **`get_secret_value`:** kept, but off unless the entry or backend sets
    `value_allowed`. A refusal names the recipes that are allowed.
 4. **Language and layout:** Go, following golang-template.
+
+## Prototype status
+
+Built and tested:
+- the catalog, with discovery rules, self-describing items, ask-only and
+  hidden items;
+- types, with fallback and projection, configured types, and types created
+  at runtime and stored in the backend;
+- the libsecret backend;
+- the env, file, stdin, git-credential and value recipes;
+- the delegate and exec channels;
+- store triage, with quarantine, no self-approval, no overwrite without
+  `--overwrite`, and expiry;
+- the audit log, every MCP tool, and the CLI.
+
+Not built yet:
+- URL-mode elicitation;
+- the generic `exec` backend and other backends;
+- a `types.d/` home for created types when no backend can hold them;
+- backend-provided recipe modes.
+

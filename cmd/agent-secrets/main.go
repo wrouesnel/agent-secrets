@@ -4,8 +4,8 @@ import (
 	"context"
 	"os"
 
-	"github.com/wrouesnel/ctxstdio"
 	"github.com/wrouesnel/agent-secrets/pkg/entrypoints/agent_secrets"
+	"github.com/wrouesnel/ctxstdio"
 )
 
 func main() {

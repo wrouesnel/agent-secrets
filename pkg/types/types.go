@@ -66,7 +66,7 @@ type Def struct {
 	// Open types accept fields beyond those listed (opaque is open).
 	Open      bool       `json:"open,omitempty"      yaml:"open,omitempty"`
 	Fallbacks []Fallback `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
-	Recipes   Recipes    `json:"recipes"             yaml:"recipes,omitempty"`
+	Recipes   Recipes    `json:"recipes,omitempty"   yaml:"recipes,omitempty"`
 	Origin    Origin     `json:"origin,omitempty"    yaml:"-"`
 	// Source names where a created type is held (a backend, or the state dir).
 	Source string `json:"source,omitempty" yaml:"-"`

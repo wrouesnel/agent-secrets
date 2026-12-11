@@ -16,13 +16,18 @@ type Query struct {
 	Type    string `json:"type,omitempty"`
 	Service string `json:"service,omitempty"`
 	ID      string `json:"id,omitempty"`
+	// Account narrows the match to entries whose username or user is this.
+	Account string `json:"account,omitempty"`
 }
 
-// ParseRef parses the CLI's secret reference: "#id", "type@service",
-// "type" or "@service".
+// ParseRef parses the CLI's secret reference: "#id", "type#id",
+// "type@service", "type" or "@service".
 func ParseRef(s string) (Query, error) {
-	if strings.HasPrefix(s, "#") {
-		return Query{ID: s[1:]}, nil
+	if typ, id, ok := strings.Cut(s, "#"); ok {
+		if id == "" {
+			return Query{}, fmt.Errorf("empty id in %q", s)
+		}
+		return Query{Type: typ, ID: id}, nil
 	}
 	typ, service, _ := strings.Cut(s, "@")
 	if typ == "" && service == "" {
@@ -34,7 +39,7 @@ func ParseRef(s string) (Query, error) {
 func (q Query) String() string {
 	switch {
 	case q.ID != "":
-		return "#" + q.ID
+		return q.Type + "#" + q.ID
 	case q.Service == "":
 		return q.Type
 	default:
@@ -77,6 +82,17 @@ func (e *AskOnlyError) Error() string {
 	return fmt.Sprintf("secret %s exists but can't be used through agent-secrets: %s", e.Entry.ID, e.Entry.AskOnly)
 }
 
+func (c *Catalog) servesQuery(e *Entry, q Query) bool {
+	if q.Account != "" {
+		for _, f := range []string{"username", "user"} {
+			if src, ok := e.Fields[f]; ok && src.IsLiteral && src.Literal != q.Account {
+				return false
+			}
+		}
+	}
+	return c.serves(e, q.Service)
+}
+
 func (c *Catalog) serves(e *Entry, service string) bool {
 	if service == "" {
 		return true
@@ -109,7 +125,7 @@ func (c *Catalog) Resolve(q Query) (*Resolution, error) {
 		if e == nil {
 			return nil, fmt.Errorf("%w: no entry %q", ErrNotFound, q.ID)
 		}
-		if !c.serves(e, q.Service) {
+		if !c.servesQuery(e, q) {
 			return nil, fmt.Errorf("entry %s is for %q, not %q", e.ID, e.Service, q.Service)
 		}
 		if e.AskOnly != "" {
@@ -126,7 +142,7 @@ func (c *Catalog) Resolve(q Query) (*Resolution, error) {
 	}
 	if q.Type == "" {
 		// Any type for this service.
-		return c.pick(q, "", c.matching(func(e *Entry) bool { return c.serves(e, q.Service) }))
+		return c.pick(q, "", c.matching(func(e *Entry) bool { return c.servesQuery(e, q) }))
 	}
 	if _, ok := c.Types.Get(q.Type); !ok {
 		return nil, fmt.Errorf("unknown type %q; list_types shows the known ones", q.Type)
@@ -142,11 +158,11 @@ func (c *Catalog) Resolve(q Query) (*Resolution, error) {
 			continue
 		}
 		tried = append(tried, u)
-		exact := c.matching(func(e *Entry) bool { return e.Type == u && c.serves(e, q.Service) })
+		exact := c.matching(func(e *Entry) bool { return e.Type == u && c.servesQuery(e, q) })
 		cands := exact
 		if len(usable(cands)) == 0 && u != types.Opaque {
 			cands = append(cands, c.matching(func(e *Entry) bool {
-				return e.Type != u && c.serves(e, q.Service) && c.Types.Generalizes(e.Type, u)
+				return e.Type != u && c.servesQuery(e, q) && c.Types.Generalizes(e.Type, u)
 			})...)
 		}
 		use := usable(cands)

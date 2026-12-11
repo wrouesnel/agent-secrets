@@ -42,16 +42,35 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-func TestRun(t *testing.T) {
-	configPath := writeConfig(t, "{}\n")
-	if exitCode, _, _ := runEntrypoint(t, "--config-file", configPath); exitCode != 0 {
-		t.Fatalf("exit code: got %d, want 0", exitCode)
+func TestCheckConfig(t *testing.T) {
+	configPath := writeConfig(t, "version: 1\nstate_dir: "+t.TempDir()+"\nbackends:\n  kr: {kind: memory}\n")
+	exitCode, stdOut, stdErr := runEntrypoint(t, "--config-file", configPath, "check-config")
+	if exitCode != 0 {
+		t.Fatalf("exit code: got %d, want 0: %s", exitCode, stdErr)
+	}
+	if !strings.Contains(stdOut, "Entries: 0") {
+		t.Errorf("unexpected output %q", stdOut)
+	}
+}
+
+func TestExecPassesExitCode(t *testing.T) {
+	configPath := writeConfig(t, `version: 1
+state_dir: `+t.TempDir()+`
+backends:
+  kr: {kind: memory}
+catalog:
+  entries:
+    - {id: lit, type: api-token, service: x.example, fields: {token: {value: "abcdef"}}}
+`)
+	exitCode, _, stdErr := runEntrypoint(t, "--config-file", configPath, "exec", "api-token@x.example", "--", "sh", "-c", `test "$API_TOKEN" = abcdef && exit 3`)
+	if exitCode != 3 {
+		t.Fatalf("exit code: got %d, want 3: %s", exitCode, stdErr)
 	}
 }
 
 func TestMissingConfigFileFails(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "missing.yml")
-	if exitCode, _, _ := runEntrypoint(t, "--config-file", configPath); exitCode != 1 {
+	if exitCode, _, _ := runEntrypoint(t, "--config-file", configPath, "check-config"); exitCode != 1 {
 		t.Fatalf("exit code: got %d, want 1", exitCode)
 	}
 }

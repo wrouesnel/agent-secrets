@@ -1,0 +1,558 @@
+// Package triage holds proposed stores and type definitions until a reviewer
+// approves or rejects them. Values wait in the store backend under quarantine
+// attributes; the metadata waits in a 0600 file with no values in it.
+package triage
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wrouesnel/agent-secrets/pkg/audit"
+	"github.com/wrouesnel/agent-secrets/pkg/backend"
+	"github.com/wrouesnel/agent-secrets/pkg/catalog"
+	"github.com/wrouesnel/agent-secrets/pkg/identity"
+	"github.com/wrouesnel/agent-secrets/pkg/secret"
+	"github.com/wrouesnel/agent-secrets/pkg/types"
+)
+
+// Record kinds and statuses.
+const (
+	KindStore = "store"
+	KindType  = "type"
+
+	StatusPending  = "pending"
+	StatusApproved = "approved"
+	StatusRejected = "rejected"
+	StatusExpired  = "expired"
+)
+
+// Record is one pending or decided request. It never holds a secret value.
+type Record struct {
+	ID          string            `json:"id"`
+	Kind        string            `json:"kind"`
+	Status      string            `json:"status"`
+	Created     time.Time         `json:"created"`
+	Updated     time.Time         `json:"updated"`
+	Requester   string            `json:"requester"`
+	Reason      string            `json:"reason,omitempty"`
+	Type        string            `json:"type,omitempty"`
+	Service     string            `json:"service,omitempty"`
+	ProposedID  string            `json:"proposed_id,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Backend     string            `json:"backend,omitempty"`
+	SecretKeys  []string          `json:"secret_fields,omitempty"`
+	Plain       map[string]string `json:"plain_fields,omitempty"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
+	TypeDef     *types.Def        `json:"type_definition,omitempty"`
+	Reviewer    string            `json:"reviewer,omitempty"`
+	Decision    string            `json:"decision,omitempty"`
+	FinalID     string            `json:"final_id,omitempty"`
+	FinalAttrs  map[string]string `json:"final_attributes,omitempty"`
+	Usage       string            `json:"usage,omitempty"`
+}
+
+// Manager runs triage for one environment.
+type Manager struct {
+	Dir          string
+	Policy       string // triage, deny or direct
+	TypePolicy   string // allow, triage or deny
+	StoreBackend string
+	TypeBackend  string
+	TTL          time.Duration
+	Catalog      *catalog.Catalog
+	Audit        *audit.Log
+	Now          func() time.Time
+}
+
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *Manager) pendingDir() string { return filepath.Join(m.Dir, "pending") }
+
+func newID(prefix string) string {
+	b := make([]byte, 5)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+var idRe = regexp.MustCompile(`^[a-z]-[0-9a-f]{10}$`)
+
+func (m *Manager) path(id string) (string, error) {
+	if !idRe.MatchString(id) {
+		return "", fmt.Errorf("invalid id %q", id)
+	}
+	return filepath.Join(m.pendingDir(), id+".json"), nil
+}
+
+func (m *Manager) save(r *Record) error {
+	if err := os.MkdirAll(m.pendingDir(), 0o700); err != nil {
+		return err
+	}
+	p, err := m.path(r.ID)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// Get loads a record.
+func (m *Manager) Get(id string) (*Record, error) {
+	p, err := m.path(id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("no triage record %s", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r Record
+	return &r, json.Unmarshal(data, &r)
+}
+
+// List returns records, newest first; status "" means all.
+func (m *Manager) List(status string) ([]*Record, error) {
+	entries, err := os.ReadDir(m.pendingDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []*Record
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok {
+			continue
+		}
+		r, err := m.Get(id)
+		if err != nil {
+			continue
+		}
+		if status == "" || r.Status == status {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	return out, nil
+}
+
+// StoreRequest proposes storing a secret.
+type StoreRequest struct {
+	Type        string
+	Service     string
+	Reason      string
+	ProposedID  string
+	Description string
+	Attributes  map[string]string
+	Values      secret.Fields
+	TypeDef     *types.Def
+	Requester   string
+}
+
+func (m *Manager) backend(name string) (backend.Backend, error) {
+	b, ok := m.Catalog.Backends[name]
+	if !ok {
+		return nil, fmt.Errorf("no backend %q to store in; set store.backend", name)
+	}
+	if !b.Caps().Store {
+		return nil, fmt.Errorf("backend %s can't store", name)
+	}
+	return b, nil
+}
+
+// typeFor returns the definition for a request, validating a new one.
+func (m *Manager) typeFor(name string, def *types.Def) (*types.Def, error) {
+	if d, ok := m.Catalog.Types.Get(name); ok {
+		if def != nil {
+			return nil, fmt.Errorf("type %s already exists; don't send a definition", name)
+		}
+		return d, nil
+	}
+	if def == nil {
+		return nil, fmt.Errorf("type %s doesn't exist; send its definition with the store request, or define it first", name)
+	}
+	if def.Name != name {
+		return nil, fmt.Errorf("the definition is for %s, not %s", def.Name, name)
+	}
+	if m.TypePolicy == "deny" {
+		return nil, errors.New("creating types is turned off in this environment")
+	}
+	d := *def
+	d.Origin = types.OriginCreated
+	if err := m.Catalog.Types.Validate(&d); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// splitFields separates secret and non-secret values, checking required
+// fields. For open types every field is secret.
+func splitFields(def *types.Def, vals secret.Fields) (secretKeys []string, plain map[string]string, err error) {
+	plain = map[string]string{}
+	for name, v := range vals {
+		f, known := def.Fields[name]
+		if !known && !def.Open {
+			return nil, nil, fmt.Errorf("type %s has no field %q (fields: %s)", def.Name, name, strings.Join(def.FieldNames(), ", "))
+		}
+		if known && !f.Secret {
+			plain[name] = v.Reveal()
+			continue
+		}
+		secretKeys = append(secretKeys, name)
+	}
+	for name, f := range def.Fields {
+		if _, ok := vals[name]; !ok && !f.Optional && f.Default == "" {
+			return nil, nil, fmt.Errorf("field %q is required for type %s", name, def.Name)
+		}
+	}
+	if len(secretKeys) == 0 {
+		return nil, nil, errors.New("nothing secret to store")
+	}
+	sort.Strings(secretKeys)
+	return secretKeys, plain, nil
+}
+
+func quarantineRef(id, field string) backend.Ref {
+	return backend.Ref{backend.AttrKind: backend.KindPending, backend.AttrPending: id, backend.AttrField: field}
+}
+
+// Submit quarantines a store request, or with policy direct stores it at
+// once. The caller should then notify the reviewer.
+func (m *Manager) Submit(ctx context.Context, req StoreRequest) (*Record, error) {
+	if m.Policy == "deny" {
+		return nil, errors.New("storing secrets through agent-secrets is turned off in this environment")
+	}
+	if req.Reason == "" {
+		return nil, errors.New("give a reason: the reviewer needs to know what this is for")
+	}
+	def, err := m.typeFor(req.Type, req.TypeDef)
+	if err != nil {
+		return nil, err
+	}
+	secretKeys, plain, err := splitFields(def, req.Values)
+	if err != nil {
+		return nil, err
+	}
+	b, err := m.backend(m.StoreBackend)
+	if err != nil {
+		return nil, err
+	}
+	now := m.now()
+	r := &Record{
+		ID: newID("p-"), Kind: KindStore, Status: StatusPending, Created: now, Updated: now,
+		Requester: req.Requester, Reason: req.Reason, Type: req.Type, Service: req.Service,
+		ProposedID: req.ProposedID, Description: req.Description, Backend: b.Name(),
+		SecretKeys: secretKeys, Plain: plain, Attributes: req.Attributes,
+	}
+	if req.TypeDef != nil {
+		r.TypeDef = def
+	}
+	for _, k := range secretKeys {
+		label := fmt.Sprintf("agent-secrets pending %s %s", r.ID, k)
+		if err := b.Store(ctx, quarantineRef(r.ID, k), label, req.Values[k], false); err != nil {
+			m.dropQuarantine(ctx, r)
+			return nil, fmt.Errorf("quarantining %s: %w", k, err)
+		}
+	}
+	if err := m.save(r); err != nil {
+		m.dropQuarantine(ctx, r)
+		return nil, err
+	}
+	m.Audit.Record(audit.Event{Session: req.Requester, Action: "store.submit", ID: r.ID, Type: r.Type, Backend: r.Backend, Outcome: "pending", Detail: req.Service})
+	if m.Policy == "direct" {
+		return m.Approve(ctx, r.ID, "policy:direct", ApproveOptions{})
+	}
+	return r, nil
+}
+
+// SubmitType proposes a new type. With type policy allow it is defined at
+// once.
+func (m *Manager) SubmitType(ctx context.Context, def types.Def, reason, requester string) (*Record, error) {
+	d, err := m.typeFor(def.Name, &def)
+	if err != nil {
+		return nil, err
+	}
+	now := m.now()
+	r := &Record{ID: newID("t-"), Kind: KindType, Status: StatusPending, Created: now, Updated: now,
+		Requester: requester, Reason: reason, Type: def.Name, TypeDef: d, Backend: m.TypeBackend}
+	if m.TypePolicy == "allow" {
+		if err := m.defineType(ctx, d); err != nil {
+			return nil, err
+		}
+		r.Status, r.Reviewer, r.Decision = StatusApproved, "policy:allow", "created at once by policy"
+		r.Usage = fmt.Sprintf("Store secrets of this type with: agent-secrets store --type %s ...", d.Name)
+		m.Audit.Record(audit.Event{Session: requester, Action: "type.define", Type: d.Name, Backend: m.TypeBackend, Outcome: "created"})
+		return r, nil
+	}
+	if err := m.save(r); err != nil {
+		return nil, err
+	}
+	m.Audit.Record(audit.Event{Session: requester, Action: "type.submit", ID: r.ID, Type: d.Name, Outcome: "pending"})
+	return r, nil
+}
+
+func (m *Manager) defineType(ctx context.Context, d *types.Def) error {
+	b, ok := m.Catalog.Backends[m.TypeBackend]
+	if !ok || !backend.CanHoldTypes(b) {
+		return fmt.Errorf("no backend that can hold type definitions (types.backend is %q)", m.TypeBackend)
+	}
+	def := *d
+	if err := backend.DefineType(ctx, b, def); err != nil {
+		return err
+	}
+	// Make it usable in this process too.
+	reg, problems, err := types.NewRegistry(nil, append(createdTypes(m.Catalog.Types), def))
+	if err == nil && len(problems) == 0 {
+		m.Catalog.Types = reg
+	}
+	return nil
+}
+
+func createdTypes(r *types.Registry) []types.Def {
+	var out []types.Def
+	for _, d := range r.All() {
+		if d.Origin == types.OriginCreated || d.Origin == types.OriginConfig {
+			out = append(out, *d)
+		}
+	}
+	return out
+}
+
+// ApproveOptions let the reviewer amend a request.
+type ApproveOptions struct {
+	FinalID    string
+	Attributes map[string]string
+	Overwrite  bool
+}
+
+var slugRe = regexp.MustCompile(`[^a-zA-Z0-9._@/-]+`)
+
+func (m *Manager) dropQuarantine(ctx context.Context, r *Record) {
+	b, ok := m.Catalog.Backends[r.Backend]
+	if !ok {
+		return
+	}
+	for _, k := range r.SecretKeys {
+		_ = b.Delete(ctx, quarantineRef(r.ID, k))
+	}
+}
+
+func exists(ctx context.Context, b backend.Backend, ref backend.Ref) (bool, error) {
+	items, err := b.Enumerate(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, it := range items {
+		if len(it.Attrs) == len(ref) && backend.Matches(it.Attrs, ref) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Approve stores a pending request at its final attributes, or defines a
+// pending type. It refuses self-approval and, without Overwrite, refuses to
+// replace an existing entry or item.
+func (m *Manager) Approve(ctx context.Context, id, reviewer string, opts ApproveOptions) (*Record, error) {
+	r, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if r.Status != StatusPending {
+		return nil, fmt.Errorf("%s is %s, not pending", id, r.Status)
+	}
+	if !strings.HasPrefix(reviewer, "policy:") && identity.Same(reviewer, r.Requester) {
+		return nil, errors.New("the requester can't approve its own request")
+	}
+	if r.Kind == KindType {
+		if _, exists := m.Catalog.Types.Get(r.TypeDef.Name); exists {
+			return nil, fmt.Errorf("type %s exists already", r.TypeDef.Name)
+		}
+		if err := m.defineType(ctx, r.TypeDef); err != nil {
+			return nil, err
+		}
+		r.Status, r.Reviewer, r.Updated = StatusApproved, reviewer, m.now()
+		r.Usage = fmt.Sprintf("Type %s is defined.", r.TypeDef.Name)
+		m.Audit.Record(audit.Event{Session: reviewer, Action: "type.approve", ID: r.ID, Type: r.Type, Outcome: "approved"})
+		return r, m.save(r)
+	}
+
+	b, err := m.backend(r.Backend)
+	if err != nil {
+		return nil, err
+	}
+	if r.TypeDef != nil {
+		if _, ok := m.Catalog.Types.Get(r.TypeDef.Name); !ok {
+			if err := m.defineType(ctx, r.TypeDef); err != nil {
+				return nil, fmt.Errorf("defining type %s: %w", r.TypeDef.Name, err)
+			}
+		}
+	}
+	finalID := opts.FinalID
+	if finalID == "" {
+		finalID = r.ProposedID
+	}
+	if finalID == "" {
+		finalID = slugRe.ReplaceAllString(r.Type+"/"+r.Service, "-")
+	}
+	if e := m.Catalog.Find(finalID); e != nil && !opts.Overwrite {
+		return nil, fmt.Errorf("entry %s exists already; pass --overwrite to replace it, or choose another id", finalID)
+	}
+	base := map[string]string{}
+	for k, v := range r.Attributes {
+		base[k] = v
+	}
+	for k, v := range opts.Attributes {
+		base[k] = v
+	}
+	base[backend.AttrType] = r.Type
+	base[backend.AttrService] = r.Service
+	base[backend.AttrID] = finalID
+	for k, v := range r.Plain {
+		base["agent-secrets-f-"+k] = v
+	}
+	refs := map[string]backend.Ref{}
+	for _, k := range r.SecretKeys {
+		ref := backend.Ref(base).Clone()
+		ref[backend.AttrField] = k
+		refs[k] = ref
+		if !opts.Overwrite {
+			found, err := exists(ctx, b, ref)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				return nil, fmt.Errorf("an item with the final attributes for %s exists already; pass --overwrite to replace it", k)
+			}
+		}
+	}
+	for _, k := range r.SecretKeys {
+		v, err := b.Get(ctx, quarantineRef(r.ID, k))
+		if err != nil {
+			return nil, fmt.Errorf("reading quarantined %s: %w", k, err)
+		}
+		label := fmt.Sprintf("%s (%s)", finalID, k)
+		if r.Description != "" {
+			label = fmt.Sprintf("%s: %s (%s)", finalID, r.Description, k)
+		}
+		err = b.Store(ctx, refs[k], label, v, opts.Overwrite)
+		if err == nil {
+			var back secret.Value
+			back, err = b.Get(ctx, refs[k])
+			if err == nil && !bytes.Equal(back.Bytes(), v.Bytes()) {
+				err = errors.New("the stored copy doesn't match")
+			}
+			back.Wipe()
+		}
+		v.Wipe()
+		if err != nil {
+			return nil, fmt.Errorf("storing %s: %w", k, err)
+		}
+	}
+	m.dropQuarantine(ctx, r)
+	r.Status, r.Reviewer, r.Updated, r.FinalID = StatusApproved, reviewer, m.now(), finalID
+	r.FinalAttrs = base
+	r.Usage = fmt.Sprintf("agent-secrets exec '#%s' -- <command>   (or find_secret with id %s)", finalID, finalID)
+	m.Audit.Record(audit.Event{Session: reviewer, Action: "store.approve", ID: r.ID, Entry: finalID, Type: r.Type, Backend: r.Backend, Outcome: "approved"})
+	return r, m.save(r)
+}
+
+// Reject deletes the quarantined values and records the reason.
+func (m *Manager) Reject(ctx context.Context, id, reviewer, reason string) (*Record, error) {
+	r, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if r.Status != StatusPending {
+		return nil, fmt.Errorf("%s is %s, not pending", id, r.Status)
+	}
+	m.dropQuarantine(ctx, r)
+	r.Status, r.Reviewer, r.Decision, r.Updated = StatusRejected, reviewer, reason, m.now()
+	m.Audit.Record(audit.Event{Session: reviewer, Action: r.Kind + ".reject", ID: r.ID, Type: r.Type, Outcome: "rejected", Detail: reason})
+	return r, m.save(r)
+}
+
+// GC expires pending requests older than the TTL (deleting their values),
+// and removes decided records older than the TTL. Quarantined values with no
+// record are deleted too.
+func (m *Manager) GC(ctx context.Context) (expired, removed int, err error) {
+	recs, err := m.List("")
+	if err != nil {
+		return 0, 0, err
+	}
+	now := m.now()
+	known := map[string]bool{}
+	for _, r := range recs {
+		known[r.ID] = true
+		age := now.Sub(r.Updated)
+		switch {
+		case r.Status == StatusPending && age > m.TTL:
+			m.dropQuarantine(ctx, r)
+			r.Status, r.Decision, r.Updated = StatusExpired, "not reviewed in time", now
+			if err := m.save(r); err != nil {
+				return expired, removed, err
+			}
+			m.Audit.Record(audit.Event{Action: r.Kind + ".expire", ID: r.ID, Type: r.Type, Outcome: "expired"})
+			expired++
+		case r.Status != StatusPending && age > m.TTL:
+			p, _ := m.path(r.ID)
+			if os.Remove(p) == nil {
+				removed++
+			}
+		}
+	}
+	for name, b := range m.Catalog.Backends {
+		if !b.Caps().Enumerate || !b.Caps().Delete {
+			continue
+		}
+		items, err := b.Enumerate(ctx)
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			id := it.Attrs[backend.AttrPending]
+			if it.Attrs[backend.AttrKind] == backend.KindPending && id != "" {
+				if r, ok := findRec(recs, id); !ok || r.Status != StatusPending {
+					_ = b.Delete(ctx, it.Attrs)
+					m.Audit.Record(audit.Event{Action: "quarantine.cleanup", ID: id, Backend: name, Outcome: "deleted"})
+				}
+			}
+		}
+	}
+	return expired, removed, nil
+}
+
+func findRec(recs []*Record, id string) (*Record, bool) {
+	for _, r := range recs {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return nil, false
+}

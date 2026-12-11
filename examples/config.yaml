@@ -1,0 +1,94 @@
+# Example agent-secrets configuration for a workstation whose secrets live in
+# the desktop keyring (GNOME Keyring, KeePassXC or anything else speaking the
+# freedesktop Secret Service API).
+#
+# Install as ~/.config/agent-secrets/config.yaml, or /etc/agent-secrets/config.yaml
+# for every user; drop-ins in config.d/*.yaml next to it are merged in.
+version: 1
+environment: example-workstation
+
+types:
+  # Types agents may create at runtime: allow (default), triage or deny.
+  create: allow
+  # Types that must never fall back to a more generic one.
+  pin: []
+  # Environment-specific types. Custom names need a domain-style prefix.
+  define:
+    - name: example.com/bmc-login
+      description: Baseboard management controller login, per BMC host.
+      fields:
+        username: {}
+        password: {secret: true}
+        ipmi-kg: {secret: true, optional: true}
+      fallbacks:
+        - type: username-password
+          project: {username: username, password: password}
+      recipes:
+        env: {BMC_USER: "{username}", BMC_PASSWORD: "{password}", BMC_KG: "{ipmi-kg}"}
+
+backends:
+  keyring:
+    kind: libsecret
+    collection: login        # an alias (default, login) or a collection label
+    value_allowed: false     # get_secret_value refuses unless this is true
+
+catalog:
+  # Rules turn keyring items into typed catalog entries. Templates like
+  # {server} are replaced by the item's attributes. Items stored through
+  # agent-secrets describe themselves and need no rule.
+  discover:
+    - match: {service: github-pat}
+      type: github-pat
+      service: github.com
+      id: "github/{user}"
+      description: "GitHub PAT for {user}"
+      fields: {token: secret, username: "attr:user"}
+    # Items written by git's libsecret credential helper.
+    - match: {protocol: https, server: "*"}
+      type: git-host-credential
+      service: "{server}"
+      id: "git/{server}/{user}"
+      fields: {password: secret, username: "attr:user"}
+    # One item per field (attribute "field"), grouped into one entry.
+    - match: {service: s3}
+      type: s3-credentials
+      service: "{host}"
+      id: "s3/{bucket}"
+    - match: {service: bmc}
+      type: example.com/bmc-login
+      service: "{host}"
+      id: "bmc/{host}"
+  # Never listed.
+  hide:
+    - match: {application: "*"}
+  # Listed, but not usable through agent-secrets; the note says whom to ask.
+  ask_only:
+    - match: {service: gpg-passphrase}
+      note: Used only by the signing helper. Ask the person who manages secrets.
+  # Items no rule matches become opaque entries (default) or are ignored.
+  unmatched: opaque
+
+channels:
+  # Hand requests to another agent (or a person) through the calling agent.
+  secrets-agent:
+    kind: delegate
+    to: secrets-agent
+    how: Send it to that agent with your messaging tool, then tell the user it has been requested.
+  # Or run a prompt that stores the answer itself. Exit 0 stored, 3 declined,
+  # 4 expired; the request is also in $AGENT_SECRETS_REQUEST as JSON.
+  terminal-prompt:
+    kind: exec
+    stores: true
+    command: [/usr/local/bin/prompt-secret, -w, "{label}", "{attrs...}"]
+
+request:
+  channels: [secrets-agent]
+  by_type:
+    api-token: [terminal-prompt, secrets-agent]
+
+store:
+  policy: triage             # triage (default), deny or direct
+  backend: keyring
+  quarantine_ttl: 7d
+  reviewer:
+    channel: secrets-agent

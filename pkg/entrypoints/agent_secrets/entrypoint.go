@@ -9,12 +9,14 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"strings"
 
+	"github.com/wrouesnel/agent-secrets/pkg/config"
 	"github.com/wrouesnel/agent-secrets/version"
 	"github.com/wrouesnel/ctxstdio"
 	"github.com/wrouesnel/kongutil"
 
-	"github.com/chigopher/pathlib"
+	"github.com/spf13/afero"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -36,14 +38,14 @@ type CLIConfig struct {
 	GoRoutineOutputPath  string `default:"${application_name}.goroutines.txt" help:"Go Routine Dump Output Path"`
 
 	Logging struct {
-		Level       string   `default:"info"    help:"logging level"`
+		Level       string   `default:"warn"    help:"logging level"`
 		Format      string   `default:"console" enum:"console,json"    help:"logging format (${enum})"`
 		OutputPaths []string `default:"stderr"  help:"Paths to log to"`
 	} `embed:"" prefix:"log-"`
 
-	ConfigFile *pathlib.Path `default:"${default_configpath}" help:"Path to top-level configuration file"`
+	ConfigFile string `help:"Configuration file (default: $AGENT_SECRETS_CONFIG, then ~/.config/agent-secrets/config.yaml, then /etc/agent-secrets/config.yaml)"`
 
-	Run RunCmd `cmd:"" default:"1" help:"Run the application (default)"`
+	Commands
 }
 
 // kongExit carries an exit code requested by kong (e.g. for --help or --version) out of the
@@ -88,9 +90,8 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 
 	// Command line parsing can now happen
 	vars := kong.Vars{
-		"version":            version.Version,
-		"default_configpath": fmt.Sprintf("%s.yml", version.Name),
-		"application_name":   fmt.Sprintf("%s-%s", version.Name, Name),
+		"version":          version.Version,
+		"application_name": fmt.Sprintf("%s-%s", version.Name, Name),
 	}
 
 	// cli is the root entrypoint config parsed by kong and made available to subcommands via
@@ -100,7 +101,7 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	parser, err := kong.New(&cli,
 		kong.Name(Name),
 		kong.Description(version.Description),
-		kong.DefaultEnvars(version.Name),
+		kong.DefaultEnvars(strings.ReplaceAll(version.Name, "-", "_")),
 		kong.Writers(stdOut, stdErr),
 		kong.Exit(func(code int) { panic(kongExit{code: code}) }),
 		kongutil.PathlibMapper(),
@@ -217,19 +218,24 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 		logger.Error(line)
 	}
 
-	// config is the main configuration file.
-	config := EntrypointConfig{}
-	if err := UnmarshalConfig(cli.ConfigFile, &config); err != nil {
-		logger.Error("Could not load configuration file", zap.String("filename", cli.ConfigFile.String()), zap.Error(err))
+	// The configuration is read from the user's and system's directories,
+	// never the working directory.
+	cfg, loaded, err := config.Load(afero.NewOsFs(), cli.ConfigFile)
+	if err != nil {
+		logger.Error("Could not load configuration", zap.Error(err))
+		_, _ = fmt.Fprintf(stdErr, "agent-secrets: configuration: %v\n", err)
 		return 1
 	}
+	logger.Debug("Loaded configuration", zap.Strings("files", loaded))
+	app := &App{Cfg: cfg, ConfigFiles: loaded, StdOut: stdOut, StdErr: stdErr, StdIn: ctxstdio.Stdin(ctx)}
+	defer app.Close()
 
 	// Main application context
 	kongCtx.BindTo(sigCtx, (*context.Context)(nil))
 	// Main command line
 	kongCtx.Bind(&cli)
-	// Main config file
-	kongCtx.Bind(&config)
+	// Configuration and lazily opened broker
+	kongCtx.Bind(app)
 	// kongCtx if needed.
 	kongCtx.Bind(kongCtx)
 
@@ -249,8 +255,13 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	}
 
 	runErr := kongCtx.Run()
+	var exit ExitCode
+	if errors.As(runErr, &exit) {
+		return int(exit)
+	}
 	if runErr != nil {
-		logger.Error("Error from command", zap.Error(runErr))
+		logger.Debug("Error from command", zap.Error(runErr))
+		_, _ = fmt.Fprintf(stdErr, "agent-secrets: %v\n", runErr)
 	}
 
 	if cli.MemProfile {
@@ -258,9 +269,9 @@ func Entrypoint(ctx context.Context, args []string) (exitCode int) {
 	}
 
 	if runErr != nil {
-		logger.Warn("Exiting with error")
+		logger.Debug("Exiting with error")
 		return 1
 	}
-	logger.Info("Exiting normally")
+	logger.Debug("Exiting normally")
 	return 0
 }

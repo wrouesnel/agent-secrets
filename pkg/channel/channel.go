@@ -1,0 +1,246 @@
+// Package channel reaches a person or a delegate agent: to supply a missing
+// secret, or to review a store request.
+package channel
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wrouesnel/agent-secrets/pkg/config"
+)
+
+// Kinds of request.
+const (
+	KindSecret      = "secret"       // supply a missing secret
+	KindStoreReview = "store-review" // review a pending store
+	KindTypeReview  = "type-review"  // review a pending type definition
+)
+
+// Statuses a channel can report.
+const (
+	StatusDelegated = "delegated" // the calling agent must pass the message on
+	StatusStored    = "stored"    // the channel stored the secret itself
+	StatusNotified  = "notified"  // the reviewer has been told
+	StatusDeclined  = "declined"
+	StatusExpired   = "expired"
+	StatusFailed    = "failed"
+)
+
+// Request is what a channel carries. It never holds a value.
+type Request struct {
+	ID         string            `json:"id"`
+	Kind       string            `json:"kind"`
+	Type       string            `json:"type"`
+	Service    string            `json:"service,omitempty"`
+	Reason     string            `json:"reason,omitempty"`
+	Account    string            `json:"account,omitempty"`
+	Scopes     []string          `json:"scopes,omitempty"`
+	ProposedID string            `json:"proposed_id,omitempty"`
+	Requester  string            `json:"requester,omitempty"`
+	Attributes map[string]string `json:"attributes,omitempty"`
+	// Fields lists the type's fields, marking secret ones with "*".
+	Fields []string `json:"fields,omitempty"`
+}
+
+// Result is a channel's answer.
+type Result struct {
+	Status  string `json:"status"`
+	Channel string `json:"channel"`
+	// To and Message are set for delegated requests: the calling agent sends
+	// Message to To.
+	To      string `json:"to,omitempty"`
+	How     string `json:"how,omitempty"`
+	Message string `json:"message,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+// Channel sends a request.
+type Channel interface {
+	Name() string
+	Send(ctx context.Context, r Request) (Result, error)
+}
+
+// New builds a channel from configuration.
+func New(name string, cfg config.ChannelConfig) (Channel, error) {
+	switch cfg.Kind {
+	case "delegate":
+		return &Delegate{name: name, cfg: cfg}, nil
+	case "exec":
+		return &Exec{name: name, cfg: cfg}, nil
+	default:
+		return nil, fmt.Errorf("channel %s: unknown kind %q", name, cfg.Kind)
+	}
+}
+
+// Delegate hands the request to the calling agent to pass on, so the server
+// needs no messaging system of its own.
+type Delegate struct {
+	name string
+	cfg  config.ChannelConfig
+}
+
+func (d *Delegate) Name() string { return d.name }
+
+func attrPairs(attrs map[string]string) string {
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+" "+attrs[k])
+	}
+	return strings.Join(parts, " ")
+}
+
+// Message renders the text a delegate receives.
+func Message(r Request) string {
+	var b strings.Builder
+	switch r.Kind {
+	case KindSecret:
+		fmt.Fprintf(&b, "agent-secrets request %s: please provide a %s secret", r.ID, r.Type)
+		if r.Service != "" {
+			fmt.Fprintf(&b, " for %s", r.Service)
+		}
+		b.WriteString(".\n")
+		if r.Reason != "" {
+			fmt.Fprintf(&b, "Reason: %s\n", r.Reason)
+		}
+		if r.Account != "" {
+			fmt.Fprintf(&b, "Account: %s\n", r.Account)
+		}
+		if len(r.Scopes) > 0 {
+			fmt.Fprintf(&b, "Scopes or access needed: %s\n", strings.Join(r.Scopes, ", "))
+		}
+		if len(r.Fields) > 0 {
+			fmt.Fprintf(&b, "Fields (* = secret): %s\n", strings.Join(r.Fields, ", "))
+		}
+		if r.Requester != "" {
+			fmt.Fprintf(&b, "Requested by: %s\n", r.Requester)
+		}
+		fmt.Fprintf(&b, "So that every session finds it, store it with these attributes added to your usual ones: %s", attrPairs(r.Attributes))
+		b.WriteString(" (one item per secret field, each also with agent-secrets-field <field>; non-secret fields as attributes agent-secrets-f-<field>).\n")
+		fmt.Fprintf(&b, "When it's stored, reply with the result; the requester checks with: agent-secrets status %s", r.ID)
+	case KindStoreReview, KindTypeReview:
+		what := "store a secret"
+		if r.Kind == KindTypeReview {
+			what = "define a new secret type"
+		}
+		fmt.Fprintf(&b, "agent-secrets triage %s: a session asks to %s", r.ID, what)
+		if r.Type != "" {
+			fmt.Fprintf(&b, " (%s", r.Type)
+			if r.Service != "" {
+				fmt.Fprintf(&b, " for %s", r.Service)
+			}
+			b.WriteString(")")
+		}
+		b.WriteString(".\n")
+		if r.Reason != "" {
+			fmt.Fprintf(&b, "Reason: %s\n", r.Reason)
+		}
+		if r.Requester != "" {
+			fmt.Fprintf(&b, "Requested by: %s\n", r.Requester)
+		}
+		fmt.Fprintf(&b, "Review it with: agent-secrets triage show %s; then agent-secrets triage approve %s or agent-secrets triage reject %s --reason \"...\"", r.ID, r.ID, r.ID)
+	}
+	return b.String()
+}
+
+func (d *Delegate) Send(_ context.Context, r Request) (Result, error) {
+	how := d.cfg.How
+	if how == "" {
+		how = "Pass this message on, then tell the user it has been requested."
+	}
+	return Result{Status: StatusDelegated, Channel: d.name, To: d.cfg.To, How: how, Message: Message(r)}, nil
+}
+
+// Exec runs a configured command, such as a phone or terminal prompt that
+// stores the answer itself. Exit codes: 0 done, 3 declined, 4 expired or
+// cancelled, anything else failed. The request is also passed as JSON in
+// AGENT_SECRETS_REQUEST.
+type Exec struct {
+	name string
+	cfg  config.ChannelConfig
+}
+
+func (e *Exec) Name() string { return e.name }
+
+var argRe = regexp.MustCompile(`\{([a-z_.]+)\}`)
+
+// Args expands the command template. "{attrs...}" as a whole argument
+// expands to the attribute pairs as separate arguments.
+func (e *Exec) Args(r Request) []string {
+	label := fmt.Sprintf("%s for %s", r.Type, r.Service)
+	if r.ProposedID != "" {
+		label = r.ProposedID
+	}
+	title := fmt.Sprintf("Secret needed: %s", label)
+	if r.Kind != KindSecret {
+		title = fmt.Sprintf("Review agent-secrets request %s", r.ID)
+	}
+	vars := map[string]string{
+		"id": r.ID, "kind": r.Kind, "type": r.Type, "service": r.Service, "reason": r.Reason,
+		"account": r.Account, "scopes": strings.Join(r.Scopes, ","), "requester": r.Requester,
+		"label": label, "title": title, "body": Message(r),
+	}
+	var out []string
+	for _, a := range e.cfg.Command {
+		if a == "{attrs...}" {
+			keys := make([]string, 0, len(r.Attributes))
+			for k := range r.Attributes {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				out = append(out, k, r.Attributes[k])
+			}
+			continue
+		}
+		out = append(out, argRe.ReplaceAllStringFunc(a, func(m string) string { return vars[m[1:len(m)-1]] }))
+	}
+	return out
+}
+
+func (e *Exec) Send(ctx context.Context, r Request) (Result, error) {
+	args := e.Args(r)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	data, _ := json.Marshal(r)
+	cmd.Env = append(os.Environ(), "AGENT_SECRETS_REQUEST="+string(data))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = &stderr
+	err := cmd.Run()
+	res := Result{Channel: e.name}
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		res.Status = StatusNotified
+		if r.Kind == KindSecret && e.cfg.Stores {
+			res.Status = StatusStored
+		}
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == 3:
+		res.Status = StatusDeclined
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == 4:
+		res.Status = StatusExpired
+	default:
+		res.Status = StatusFailed
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 400 {
+			msg = msg[len(msg)-400:]
+		}
+		res.Detail = fmt.Sprintf("%v: %s", err, msg)
+	}
+	return res, nil
+}
