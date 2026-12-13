@@ -32,22 +32,20 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          # CodeQL only sees code that is compiled while it watches, so a
-          # restored build cache leaves it with nothing to analyse.
-          cache: false
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
           languages: ${{ matrix.language }}
-          # Autobuild doesn't know about mage - build with the project's own build instead.
           build-mode: manual
           # queries: security-extended,security-and-quality
 
+      # CodeQL traces the compiler through LD_PRELOAD, which doesn't follow
+      # processes started by a statically linked Go program such as mage's
+      # build binary. So run go build directly: CodeQL only needs to see the
+      # packages compiled, not the release build.
       - name: Build
-        run: |
-          go clean -cache
-          go run mage.go binary
+        run: CGO_ENABLED=0 go build ./...
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
