@@ -357,6 +357,16 @@ func defaultID(attrs backend.Ref, skip ...string) string {
 	for _, s := range skip {
 		skipSet[s] = true
 	}
+	// An exec backend's key is redundant next to the attributes parsed
+	// from it; on its own, it is the id.
+	if _, ok := attrs[backend.AttrKey]; ok {
+		for k := range attrs {
+			if k != backend.AttrKey && !skipSet[k] {
+				skipSet[backend.AttrKey] = true
+				break
+			}
+		}
+	}
 	var parts []string
 	used := map[string]bool{}
 	for _, k := range []string{"service", "host", "server", "user", "purpose"} {

@@ -3,6 +3,9 @@ package broker
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -73,5 +76,53 @@ func TestExecCaptureTimeoutAndScrub(t *testing.T) {
 	}
 	if !res.TimedOut || strings.Contains(res.Stdout, "s3cret") || !strings.Contains(res.Stdout, "[secret]") {
 		t.Fatalf("%+v", res)
+	}
+}
+
+func TestExecBackendEndToEnd(t *testing.T) {
+	store := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(store, "tokens"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, "tokens", "api.example.com"), []byte("tok-from-exec-backend\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(fmt.Sprintf(`
+version: 1
+backends:
+  files:
+    kind: exec
+    commands:
+      get: [sh, -c, 'cat "$1/$2"', sh, %[1]q, "{key}"]
+      list: [sh, -c, 'cd "$1" && find tokens -type f', sh, %[1]q]
+    key_pattern: '^tokens/(?P<service>.+)$'
+catalog:
+  discover:
+    - backend: files
+      match: {service: "*"}
+      type: api-token
+      service: "{service}"
+      id: "{service}"
+`, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StateDir = t.TempDir()
+	b, err := Open(context.Background(), cfg, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	res, err := b.ExecCapture(context.Background(), catalog.Query{Type: "api-token", Service: "api.example.com"},
+		[]string{"sh", "-c", `test "$X" = tok-from-exec-backend && echo match; echo "$X"`},
+		recipe.Options{Env: map[string]string{"X": "token"}}, "", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Entry != "api.example.com" || !strings.Contains(res.Stdout, "match") {
+		t.Errorf("%+v", res)
+	}
+	if strings.Contains(res.Stdout, "tok-from-exec-backend") {
+		t.Error("value not scrubbed from output")
 	}
 }

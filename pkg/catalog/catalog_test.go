@@ -249,3 +249,12 @@ func TestDuplicateIDsAreAmbiguous(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultIDSkipsExecKey(t *testing.T) {
+	if got := defaultID(backend.Ref{"key": "web/example.com/alice", "service": "example.com", "user": "alice"}); got != "example.com/alice" {
+		t.Errorf("with parsed attributes: %q", got)
+	}
+	if got := defaultID(backend.Ref{"key": "web/example.com/alice"}); got != "web/example.com/alice" {
+		t.Errorf("key alone: %q", got)
+	}
+}

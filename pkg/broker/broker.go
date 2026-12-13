@@ -54,6 +54,12 @@ func OpenBackends(cfg *config.Config) (map[string]backend.Backend, error) {
 			out[name] = backend.NewLibsecret(name, bc.Collection)
 		case "memory":
 			out[name] = backend.NewMemory(name)
+		case "exec":
+			e, err := backend.NewExec(name, bc.Exec)
+			if err != nil {
+				return nil, err
+			}
+			out[name] = e
 		default:
 			return nil, fmt.Errorf("backend %s: unknown kind %q", name, bc.Kind)
 		}

@@ -339,11 +339,39 @@ Backends:
   one multi-field entry.
 - **`memory`** (built): an in-process store, for tests and for trying out a
   configuration.
-- **`exec`** (planned): a generic adapter that runs configured commands for
-  get, store and list, so `pass`, `gopass`, `op read`, `bw get`,
+- **`exec`** (built): a generic adapter that runs configured commands for
+  get, list, store and delete, so `pass`, `gopass`, `op read`, `bw get`,
   `vault kv get`, `aws secretsmanager get-secret-value` and similar can be
   added in config without new code. Native backends can follow where it's
   worth it.
+  - Only `get` is required; `list`, `store` and `delete` turn on the
+    matching capabilities. Types can be held when it can list and store.
+  - Commands run without a shell, in their own process group, with a
+    timeout (30s by default). Arguments are templates: `{key}` is the item's
+    key, `{name}` an attribute. An unknown placeholder is an error; shell
+    `${...}` is left alone. As with the exec channel, an argument that an
+    attribute value turns into an option is refused, and keys with `..`
+    segments or control characters are refused.
+  - Every command also gets `AGENT_SECRETS_OP`, `AGENT_SECRETS_KEY` and
+    `AGENT_SECRETS_REF` (the attributes as JSON); `store` gets
+    `AGENT_SECRETS_LABEL`. Inside `sh -c` scripts, use these rather than
+    placeholders, which would be pasted into the script.
+  - Values travel only on `store`'s stdin and `get`'s stdout (capped at
+    1 MiB, one trailing newline removed unless `keep_newline`). Errors carry
+    the end of stderr, never stdout.
+  - `list` prints metadata only. With `list_format: keys` (the default)
+    each line is a key, and `key_pattern`'s named groups become its
+    attributes, so discovery rules work as for the keyring. With
+    `list_format: json` each line is `{"label": ..., "attributes": {...}}`,
+    for wrapper scripts over stores with their own metadata.
+  - `key` builds a key from attributes when storing. With `keys` listing,
+    a store whose attributes the key wouldn't give back is refused, since
+    the item couldn't be found again; config validation requires `key` and
+    `key_pattern` for a storing `keys` backend. Since triage stores items
+    with many attributes, a store backend in practice uses `json` listing.
+  - `not_found_exit` and `exists_exit` map exit codes to "no such item" and
+    "already exists". Without `exists_exit`, a store that mustn't replace
+    checks for the item first.
 - **`env`/`file`** (planned): values already in the server's environment or
   in files (CI runners, systemd credentials).
 
@@ -608,8 +636,8 @@ backend, recipe, the program run, outcome. Never values or command output.
 - Prototype scope: config loading, built-in types and resolution, the
   libsecret backend (enumerate + get + store), the `env`/`file`/`stdin`/
   `git-credential`/`value` recipes, the `exec` and `delegate` channels,
-  triage, and the MCP tools above. `elicitation`, the generic `exec` backend
-  and other backends follow.
+  triage, and the MCP tools above. `elicitation` and further backends
+  follow.
 
 ## Decisions
 
@@ -629,7 +657,7 @@ Built and tested:
   items, ask-only and hidden items, and unmatched items as `opaque`;
 - types, with fallback and projection, configured types, and types created
   at runtime and stored in the backend;
-- the libsecret and memory backends;
+- the libsecret, memory and generic exec backends;
 - the env, file, stdin, git-credential and value recipes;
 - the delegate and exec channels;
 - store triage, with quarantine, review material, verify, no self-approval,
@@ -643,7 +671,7 @@ Not built yet:
   it);
 - input validation in channels, such as a regex the supplied value must
   match;
-- the generic `exec` backend, the `env`/`file` backends and other backends;
+- the `env`/`file` backends and native backends beyond libsecret;
 - a `types.d/` home for created types when no backend can hold them;
 - backend-provided recipe modes;
 - recipes beyond the built-in types' env, file and stdin defaults, such as an

@@ -69,7 +69,7 @@ flowchart LR
 
     subgraph be["Backends"]
         libsecret[("Secret Service<br/>GNOME Keyring, KeePassXC")]
-        future[("pass, Vault, 1Password, ...<br/>planned")]
+        execbe[("Exec adapter<br/>pass, Vault, 1Password, any CLI")]
     end
 
     agent -- "find, run, request, store" --> front
@@ -240,9 +240,55 @@ and the more generic types it can stand in for.
 |---|---|---|
 | `libsecret` | Working | The freedesktop Secret Service over D-Bus: GNOME Keyring, KeePassXC and others. Enumerates labels and attributes only. Stores runtime type definitions as items. |
 | `memory` | Working | In-process, for tests. |
-| `exec` adapter, `pass`, Vault, 1Password, Bitwarden, cloud secret managers | Planned | |
+| `exec` | Working | Runs configured commands to get, list, store and delete, so any password manager or secrets CLI (`pass`, `gopass`, `op`, `bw`, `vault`, cloud secret managers) can be used without new code. |
+| Native Vault, 1Password, Bitwarden, cloud secret managers | Planned | |
 
 The backend interface is in [pkg/backend/backend.go](pkg/backend/backend.go).
+
+### The exec backend
+
+For example, to use entries under `web/` in a `pass` store as logins:
+
+```yaml
+backends:
+  pass:
+    kind: exec
+    commands:
+      # Prints the value. Inside sh -c, use the environment, not placeholders.
+      get: [sh, -c, 'pass show "$AGENT_SECRETS_KEY" | head -n 1']
+      # Prints keys only, never values.
+      list: [sh, -c, 'cd "${PASSWORD_STORE_DIR:-$HOME/.password-store}" && find web -name "*.gpg" | sed "s/\.gpg$//"']
+    # Named groups become attributes of each listed key.
+    key_pattern: '^web/(?P<service>[^/]+)/(?P<user>[^/]+)$'
+catalog:
+  discover:
+    - backend: pass
+      match: {service: "*", user: "*"}
+      type: username-password
+      service: "{service}"
+      fields: {password: secret, username: "attr:user"}
+```
+
+- **Commands.** Only `get` is required. `list`, `store` (value on stdin)
+  and `delete` add the matching capabilities.
+- **No shell, no values in arguments.** Commands run directly, with a
+  timeout (30s by default). Arguments are templates: `{key}` is the item's
+  key and `{name}` an attribute. Values only pass on stdin and stdout.
+- **Environment.** Each command also gets `AGENT_SECRETS_OP`,
+  `AGENT_SECRETS_KEY`, `AGENT_SECRETS_REF` (attributes as JSON) and, for
+  `store`, `AGENT_SECRETS_LABEL`, so one wrapper script can serve every
+  operation.
+- **Listing.** `list_format: keys` (the default) reads one key per line
+  and applies `key_pattern`. `list_format: json` reads one
+  `{"label": ..., "attributes": {...}}` object per line, for stores that
+  keep their own metadata.
+- **Storing.** `key` builds a key from attributes. A store whose attributes
+  the key wouldn't give back is refused, so for a backend that receives
+  approved store requests, use a wrapper script with `list_format: json`.
+- **Exit codes.** `not_found_exit` and `exists_exit` map a command's exit
+  codes to "no such item" and "already exists".
+
+See [docs/design.md](docs/design.md) for the details.
 
 ## State and audit
 
@@ -258,7 +304,7 @@ values.
 ## Status
 
 This is an early prototype. It works end to end with the Secret Service
-backend on Linux. The pieces not built yet are listed under "Prototype status"
+backend on Linux, and with any store reachable through the exec backend. The pieces not built yet are listed under "Prototype status"
 in [docs/design.md](docs/design.md).
 
 ## Development

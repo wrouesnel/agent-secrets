@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,49 @@ type BackendConfig struct {
 	Collection string `yaml:"collection"`
 	// ValueAllowed lets get_secret_value return values from this backend.
 	ValueAllowed bool `yaml:"value_allowed"`
+	// Exec configures an exec backend.
+	Exec ExecBackendConfig `yaml:",inline"`
+}
+
+// ExecBackendConfig configures the generic exec backend, which runs a
+// command for each operation. Command arguments are templates: {key} is the
+// item's key and {name} the value of attribute name. Each command also gets
+// AGENT_SECRETS_OP, AGENT_SECRETS_KEY, AGENT_SECRETS_REF (the attributes as
+// JSON) and, for store, AGENT_SECRETS_LABEL in its environment.
+type ExecBackendConfig struct {
+	Commands ExecCommands `yaml:"commands"`
+	// Key builds an item's key from its attributes, such as
+	// "agent-secrets/{agent-secrets-service}/{agent-secrets-field}".
+	// A ref that already has a "key" attribute uses that instead.
+	Key string `yaml:"key"`
+	// KeyPattern is a regular expression whose named groups become
+	// attributes of listed keys, such as "^web/(?P<service>[^/]+)$".
+	KeyPattern string `yaml:"key_pattern"`
+	// ListFormat is "keys" (default: one key per line) or "json" (one
+	// {"label": ..., "attributes": {...}} object per line).
+	ListFormat string `yaml:"list_format"`
+	// Timeout bounds each command. Default 30s.
+	Timeout Duration `yaml:"timeout"`
+	// KeepNewline keeps a trailing newline that get prints; by default one
+	// is removed.
+	KeepNewline bool `yaml:"keep_newline"`
+	// NotFoundExit and ExistsExit list exit codes that mean "no such item"
+	// (get, delete) and "already exists" (store).
+	NotFoundExit []int `yaml:"not_found_exit"`
+	ExistsExit   []int `yaml:"exists_exit"`
+}
+
+// ExecCommands are the exec backend's commands. Get is required; the others
+// enable listing, storing and deleting.
+type ExecCommands struct {
+	// Get prints the value on stdout.
+	Get []string `yaml:"get"`
+	// List prints items' metadata, never values.
+	List []string `yaml:"list"`
+	// Store reads the value on stdin.
+	Store []string `yaml:"store"`
+	// Delete removes one item.
+	Delete []string `yaml:"delete"`
 }
 
 // CatalogConfig builds the catalog.
@@ -376,6 +420,10 @@ func (c *Config) Validate() error {
 	for name, b := range c.Backends {
 		switch b.Kind {
 		case "libsecret", "memory":
+		case "exec":
+			if err := b.Exec.validate(); err != nil {
+				return fmt.Errorf("backend %q: %w", name, err)
+			}
 		default:
 			return fmt.Errorf("backend %q: unknown kind %q", name, b.Kind)
 		}
@@ -462,6 +510,29 @@ func (c *Config) Validate() error {
 	case "opaque", "ignore":
 	default:
 		return fmt.Errorf("catalog.unmatched: unknown value %q", c.Catalog.Unmatched)
+	}
+	return nil
+}
+
+func (e *ExecBackendConfig) validate() error {
+	if len(e.Commands.Get) == 0 {
+		return fmt.Errorf("an exec backend needs commands.get")
+	}
+	if e.KeyPattern != "" {
+		if _, err := regexp.Compile(e.KeyPattern); err != nil {
+			return fmt.Errorf("key_pattern: %w", err)
+		}
+	}
+	switch e.ListFormat {
+	case "", "keys":
+		// Stored items are found again by listing keys, so a key must be
+		// built on the way in and parsed back on the way out.
+		if len(e.Commands.Store) > 0 && len(e.Commands.List) > 0 && (e.Key == "" || e.KeyPattern == "") {
+			return fmt.Errorf("storing with list_format keys needs both key and key_pattern, so that stored items are listed with their attributes; or use list_format json")
+		}
+	case "json":
+	default:
+		return fmt.Errorf("list_format must be keys or json, not %q", e.ListFormat)
 	}
 	return nil
 }
