@@ -88,7 +88,10 @@ Triage tools are registered only when the server is started with
 `mcp --role triage` (for the designated reviewer): `triage_list(status)`,
 `triage_approve(id, [final_id, attributes, overwrite])`,
 `triage_verify(id, env, argv, [timeout_seconds])` and
-`triage_reject(id, reason)`.
+`triage_reject(id, reason)` and `triage_mark(id, [broken, note, clear])`.
+Marks are kept in the state directory's `marks.json` and override the
+configuration's `status` rules for their entry; a mark whose entry is gone
+is reported as a catalog problem.
 
 ### The CLI
 
@@ -110,7 +113,12 @@ expanded by a shell the command starts itself. Its output is scrubbed of the
 secret's values as it streams, unless it is going to a terminal: a person
 there may need the command's prompts, colour or pager, while an agent's shell
 captures output through a pipe. A held-back tail only waits while it could
-still be the start of a value. The CLI and MCP server share
+still be the start of a value. Besides each value and its encodings, any run
+of 12 or more bytes of a value at least 16 long is replaced, if the run
+looks random (no whitespace, and two of upper case, lower case and digits),
+so truncated tokens and single lines of multi-line values are caught too
+while ordinary words and URLs inside a value are not. Runs are matched by
+hash, so no further copies of the value are kept. The CLI and MCP server share
 one resolver and one config, so the answer is the same either way. The CLI is
 also how the human or the triage agent administers the server (`list`,
 `check-config`, `types`, `triage ...`).
@@ -354,8 +362,10 @@ Backends:
   `vault kv get`, `aws secretsmanager get-secret-value` and similar can be
   added in config without new code. Native backends can follow where it's
   worth it.
-  - Only `get` is required; `list`, `store` and `delete` turn on the
-    matching capabilities. Types can be held when it can list and store.
+  - `get` is required, except for a backend that only lists, for
+    credentials something else applies (such as a proxy that adds them to
+    requests); a discovery rule's `ask_only` note then says how to use
+    them. `list`, `store` and `delete` turn on the matching capabilities. Types can be held when it can list and store.
   - Commands run without a shell, in their own process group, with a
     timeout (30s by default). Arguments are templates: `{key}` is the item's
     key, `{name}` an attribute. An unknown placeholder is an error; shell

@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -124,5 +125,45 @@ catalog:
 	}
 	if strings.Contains(res.Stdout, "tok-from-exec-backend") {
 		t.Error("value not scrubbed from output")
+	}
+}
+
+// A list-only exec backend for credentials a proxy adds itself: listed,
+// typed and found, but never handed out.
+func TestListOnlyBackendWithAskOnlyRule(t *testing.T) {
+	cfg, err := config.Parse(`
+version: 1
+backends:
+  proxy:
+    kind: exec
+    commands:
+      list: [printf, "%s\n", "ha@home.example.com", "unifi@unifi.example.com"]
+    key_pattern: '^(?P<name>[^@]+)@(?P<host>.+)$'
+catalog:
+  discover:
+    - backend: proxy
+      match: {name: "*"}
+      type: api-token
+      service: "{host}"
+      id: "proxy/{name}"
+      ask_only: "The proxy adds {name}'s credential to HTTPS requests to {host}: call it without one."
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.StateDir = t.TempDir()
+	b, err := Open(context.Background(), cfg, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	l := b.ListCompact("", "", "")
+	if len(l.Entries) != 0 || len(l.AskOnly) != 2 {
+		t.Fatalf("%+v", l)
+	}
+	_, err = b.Find(catalog.Query{Type: "api-token", Service: "unifi.example.com"})
+	var ask *catalog.AskOnlyError
+	if !errors.As(err, &ask) || !strings.Contains(err.Error(), "adds unifi's credential to HTTPS requests to unifi.example.com") {
+		t.Errorf("%v", err)
 	}
 }

@@ -105,12 +105,46 @@ func (b *Broker) Refresh(ctx context.Context) error {
 		StoreBackend: b.Cfg.Store.Backend, TypeBackend: b.Cfg.Types.Backend,
 		TTL: time.Duration(b.Cfg.Store.QuarantineTTL), Catalog: cat, Audit: b.Audit,
 	}
+	if marks, err := b.Triage.Marks(); err != nil {
+		cat.Problems = append(cat.Problems, fmt.Sprintf("reading marks: %v", err))
+	} else {
+		for _, id := range triage.ApplyMarks(cat, marks) {
+			cat.Problems = append(cat.Problems, fmt.Sprintf("mark for %s: no such entry any more", id))
+		}
+	}
 	if expired, removed, err := b.Triage.GC(ctx); err != nil {
 		logutil.FromCtx(ctx).Warn("Triage clean-up failed", zap.Error(err))
 	} else if expired+removed > 0 {
 		logutil.FromCtx(ctx).Debug("Triage clean-up", zap.Int("expired", expired), zap.Int("removed", removed))
 	}
 	return nil
+}
+
+// Mark marks an entry broken or adds a note (see triage.Mark), or with clear
+// removes its mark.
+func (b *Broker) Mark(ctx context.Context, id string, broken bool, note string, clear bool) (*CompactEntry, error) {
+	e := b.Catalog.Find(id)
+	if e == nil {
+		return nil, fmt.Errorf("%w: no entry %q", catalog.ErrNotFound, id)
+	}
+	if !clear && !broken && note == "" {
+		return nil, fmt.Errorf("mark it broken, give a note, or clear its mark")
+	}
+	err := b.Triage.SetMark(id, triage.Mark{Broken: broken, Note: note, By: b.Session}, clear)
+	action := "mark"
+	if clear {
+		action = "mark.clear"
+	}
+	b.Audit.Record(audit.Event{Session: b.Session, Action: action, Entry: id, Outcome: outcome(err), Detail: note})
+	if err != nil {
+		return nil, err
+	}
+	b.refreshAfterChange(ctx)
+	if e = b.Catalog.Find(id); e == nil {
+		return nil, fmt.Errorf("%w: no entry %q", catalog.ErrNotFound, id)
+	}
+	ce := compact(e)
+	return &ce, nil
 }
 
 // refreshAfterChange reloads the catalog after a store or new type. The

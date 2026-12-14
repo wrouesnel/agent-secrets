@@ -75,3 +75,28 @@ func TestBrokenEntryWarns(t *testing.T) {
 		t.Errorf("list: %+v", l)
 	}
 }
+
+func TestMarks(t *testing.T) {
+	b := open(t)
+	ctx := context.Background()
+	if _, err := b.Mark(ctx, "nope", true, "", false); err == nil {
+		t.Error("marked a missing entry")
+	}
+	if _, err := b.Mark(ctx, "git/git.example.com", false, "", false); err == nil {
+		t.Error("empty mark accepted")
+	}
+	e, err := b.Mark(ctx, "git/git.example.com", true, "revoked", false)
+	if err != nil || !e.Broken || e.Note != "revoked" {
+		t.Fatalf("%+v %v", e, err)
+	}
+	// It survives a refresh, as other sessions would see it.
+	if err := b.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Catalog.Find("git/git.example.com"); !got.Broken || got.Note != "revoked" {
+		t.Errorf("after refresh: %+v", got)
+	}
+	if e, err := b.Mark(ctx, "git/git.example.com", false, "", true); err != nil || e.Broken || e.Note != "" {
+		t.Errorf("clear: %+v %v", e, err)
+	}
+}

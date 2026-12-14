@@ -171,6 +171,10 @@ type Rule struct {
 	// single item's value fills the type's only secret field.
 	Fields       map[string]string `yaml:"fields"`
 	ValueAllowed *bool             `yaml:"value_allowed"`
+	// AskOnly, a template like Description, makes the entries listed but
+	// not usable: the note says what to do instead, such as using a proxy
+	// that adds the credential itself.
+	AskOnly string `yaml:"ask_only"`
 }
 
 // EntryConfig declares an entry by hand.
@@ -547,8 +551,11 @@ func (c *Config) Validate() error {
 }
 
 func (e *ExecBackendConfig) validate() error {
-	if len(e.Commands.Get) == 0 {
-		return fmt.Errorf("an exec backend needs commands.get")
+	if len(e.Commands.Get) == 0 && len(e.Commands.List) == 0 {
+		return fmt.Errorf("an exec backend needs commands.get, or commands.list for one that only lists")
+	}
+	if len(e.Commands.Get) == 0 && len(e.Commands.Store) > 0 {
+		return fmt.Errorf("an exec backend that stores needs commands.get")
 	}
 	if e.KeyPattern != "" {
 		if _, err := regexp.Compile(e.KeyPattern); err != nil {

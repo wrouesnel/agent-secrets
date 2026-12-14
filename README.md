@@ -33,7 +33,9 @@ them.
 - **Some cheap measures are included anyway, to prevent accidents:**
   - values never go on command lines;
   - command output is scrubbed of secret values, including common encodings
-    of them: over MCP always, and from `agent-secrets exec` whenever it isn't
+    of them and any run of 12 or more random-looking characters of a long
+    value, which catches truncated tokens and single lines of multi-line
+    secrets: over MCP always, and from `agent-secrets exec` whenever it isn't
     going to a terminal (so an agent's shell gets it scrubbed, and a person
     at a terminal gets the command's own output, prompts and colour);
   - the git credential helper answers only for HTTPS remotes;
@@ -175,6 +177,7 @@ agent-secrets triage show ID
 agent-secrets triage verify ID --env API_TOKEN -- ./check-token.sh
 agent-secrets triage approve ID
 agent-secrets triage reject ID --reason "wrong account"
+agent-secrets mark ID --broken --note "revoked"   # or --clear
 
 # Types
 agent-secrets types list
@@ -195,7 +198,7 @@ cover clients without a shell, and the cases where something is missing.
 | `request_secret` | Ask for a missing secret; with an `id`, check whether it has arrived. |
 | `store_secret` | Propose storing a new secret, for review. |
 | `secret_types` | List types; with `define`, propose a new one. `verbose` adds the environment's backends, channels and store policy. |
-| `triage_list`, `triage_verify`, `triage_approve`, `triage_reject` | Review proposals (with `--role triage` only). `triage_verify` runs a check command with the pending value and returns only its exit code. |
+| `triage_list`, `triage_verify`, `triage_approve`, `triage_reject`, `triage_mark` | Review proposals, and mark entries broken (with `--role triage` only). `triage_verify` runs a check command with the pending value and returns only its exit code. |
 
 ## Types and fallback
 
@@ -264,6 +267,37 @@ catalog:
       note: "Token revoked; not replaced."
 ```
 
+A reviewer who finds a dead secret can mark it without editing the
+configuration, with `agent-secrets mark ID --broken --note "..."` (or the
+`triage_mark` tool), and remove the mark with `--clear`. Marks are kept in
+the state directory and override status rules for their entry.
+
+### Credentials that something else adds
+
+Some credentials are never handed to programs: an HTTPS proxy adds them to
+requests itself. A discovery rule with an `ask_only` note lists them, with a
+type and service, so an agent that asks for one is told how to use it
+instead of requesting a secret that already exists. The exec backend can
+list them without a `get` command:
+
+```yaml
+backends:
+  proxy:
+    kind: exec
+    commands:
+      # Tab-separated name and host, joined as name@host.
+      list: [sh, -c, "my-proxy credentials | cut -f1,2 --output-delimiter=@"]
+    key_pattern: '^(?P<name>[^@]+)@(?P<host>.+)$'
+catalog:
+  discover:
+    - backend: proxy
+      match: {name: "*"}
+      type: api-token
+      service: "{host}"
+      id: "proxy/{name}"
+      ask_only: "The proxy adds this credential to HTTPS requests to {host}: call it without one."
+```
+
 ## Backends
 
 | Backend | Status | Notes |
@@ -299,8 +333,9 @@ catalog:
       fields: {password: secret, username: "attr:user"}
 ```
 
-- **Commands.** Only `get` is required. `list`, `store` (value on stdin)
-  and `delete` add the matching capabilities.
+- **Commands.** `get` is required, unless the backend only lists (see
+  above). `list`, `store` (value on stdin) and `delete` add the matching
+  capabilities.
 - **No shell, no values in arguments.** Commands run directly, with a
   timeout (30s by default). Arguments are templates: `{key}` is the item's
   key and `{name}` an attribute. Values only pass on stdin and stdout.

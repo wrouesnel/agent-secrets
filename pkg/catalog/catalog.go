@@ -499,6 +499,7 @@ func (c *Catalog) ruleEntry(g *group) *Entry {
 		Type:        r.Type,
 		Service:     expand(r.Service, attrs),
 		Description: expand(r.Description, attrs),
+		AskOnly:     expand(r.AskOnly, attrs),
 		Label:       g.items[0].Label,
 		Fields:      map[string]FieldSource{},
 		Origin:      "rule",

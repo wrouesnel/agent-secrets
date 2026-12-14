@@ -85,13 +85,14 @@ type Commands struct {
 	Find          FindCmd          `cmd:"" help:"Find the secret for TYPE@SERVICE, TYPE#ID or #ID and show how to use it."`
 	Exec          ExecCmd          `cmd:"" help:"Run a command with a secret: agent-secrets exec REF -- command args..."`
 	Get           GetCmd           `cmd:"" help:"Print a secret's value, where the environment allows it."`
-	GitCredential GitCredentialCmd `cmd:"" help:"git credential helper: git -c credential.helper='!agent-secrets git-credential' ..." name:"git-credential"`
+	GitCredential GitCredentialCmd `cmd:"" help:"git credential helper: git -c credential.helper='!agent-secrets git-credential' ..."              name:"git-credential"`
 	Request       RequestCmd       `cmd:"" help:"Ask for a missing secret through the configured channels."`
 	Status        StatusCmd        `cmd:"" help:"Show the status of a request (r-...) or pending store or type (p-..., t-...)."`
 	Store         StoreCmd         `cmd:"" help:"Propose storing a secret read from stdin; it is reviewed first."`
+	Mark          MarkCmd          `cmd:"" help:"Mark a secret broken or add a note to it, such as for a revoked token; --clear removes the mark."`
 	Types         TypesCmd         `cmd:"" help:"List or define secret types."`
 	Triage        TriageCmd        `cmd:"" help:"Review pending stores and types."`
-	CheckConfig   CheckConfigCmd   `cmd:"" help:"Validate the configuration and show the catalog it produces."                        name:"check-config"`
+	CheckConfig   CheckConfigCmd   `cmd:"" help:"Validate the configuration and show the catalog it produces."                                     name:"check-config"`
 }
 
 // McpCmd serves MCP.
@@ -149,6 +150,26 @@ func (c *ListCmd) Run(ctx context.Context, a *App) error {
 		fmt.Fprintf(a.StdErr, "problem: %s\n", p)
 	}
 	return nil
+}
+
+// MarkCmd marks an entry.
+type MarkCmd struct {
+	ID     string `arg:""                                                     help:"The entry's id."`
+	Broken bool   `help:"The secret is known not to work."`
+	Note   string `help:"Shown with the entry in list and find, and on exec."`
+	Clear  bool   `help:"Remove the mark."`
+}
+
+func (c *MarkCmd) Run(ctx context.Context, a *App) error {
+	b, err := a.Broker(ctx, "cli")
+	if err != nil {
+		return err
+	}
+	e, err := b.Mark(ctx, strings.TrimPrefix(c.ID, "#"), c.Broken, c.Note, c.Clear)
+	if err != nil {
+		return err
+	}
+	return a.json(e)
 }
 
 // FindCmd resolves a reference.

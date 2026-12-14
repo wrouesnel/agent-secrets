@@ -162,6 +162,13 @@ type verifyIn struct {
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 }
 
+type markIn struct {
+	ID     string `json:"id"               jsonschema:"the entry's id"`
+	Broken bool   `json:"broken,omitempty" jsonschema:"the secret is known not to work, such as a revoked token"`
+	Note   string `json:"note,omitempty"   jsonschema:"shown with the entry in list and find, and on exec"`
+	Clear  bool   `json:"clear,omitempty"  jsonschema:"remove the entry's mark"`
+}
+
 type rejectIn struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
@@ -284,6 +291,12 @@ func (s *Server) MCP(version string) *mcp.Server {
 				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 					code, err := b.Triage.Verify(ctx, in.ID, b.Session, in.Env, in.Argv, time.Duration(in.TimeoutSeconds)*time.Second)
 					return map[string]any{"id": in.ID, "exit_code": code}, err
+				})
+			})
+		mcp.AddTool(srv, tool("triage_mark", "Mark a catalog entry broken or add a note to it, such as for a revoked token; clear removes the mark. It stays usable, with the note shown to agents and a working entry preferred over it."),
+			func(ctx context.Context, req *mcp.CallToolRequest, in markIn) (*mcp.CallToolResult, any, error) {
+				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
+					return b.Mark(ctx, in.ID, in.Broken, in.Note, in.Clear)
 				})
 			})
 		mcp.AddTool(srv, tool("triage_reject", "Reject a pending store or type; its quarantined value is deleted."),

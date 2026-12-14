@@ -44,8 +44,11 @@ type Exec struct {
 // NewExec builds an exec backend from validated configuration.
 func NewExec(name string, cfg config.ExecBackendConfig) (*Exec, error) {
 	e := &Exec{name: name, cfg: cfg}
-	if len(cfg.Commands.Get) == 0 {
-		return nil, fmt.Errorf("backend %s: an exec backend needs commands.get", name)
+	if len(cfg.Commands.Get) == 0 && len(cfg.Commands.List) == 0 {
+		return nil, fmt.Errorf("backend %s: an exec backend needs commands.get, or commands.list for one that only lists", name)
+	}
+	if len(cfg.Commands.Get) == 0 && len(cfg.Commands.Store) > 0 {
+		return nil, fmt.Errorf("backend %s: an exec backend that stores needs commands.get", name)
 	}
 	if cfg.KeyPattern != "" {
 		re, err := regexp.Compile(cfg.KeyPattern)
@@ -268,6 +271,9 @@ func (e *Exec) run(ctx context.Context, op string, tmpl []string, ref Ref, label
 }
 
 func (e *Exec) Get(ctx context.Context, ref Ref) (secret.Value, error) {
+	if len(e.cfg.Commands.Get) == 0 {
+		return secret.Value{}, fmt.Errorf("backend %s only lists: %w", e.name, ErrUnsupported)
+	}
 	out := &limitBuffer{limit: execValueLimit}
 	defer out.wipe()
 	code, err := e.run(ctx, "get", e.cfg.Commands.Get, ref, "", nil, out)

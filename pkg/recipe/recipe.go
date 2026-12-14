@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/url"
 	"os"
@@ -57,7 +58,11 @@ type Prepared struct {
 	Stdin []byte
 	// secrets are the values to scrub from captured output.
 	secrets [][]byte
-	dir     *pathlib.Path
+	// long are the values long enough for partial matching, and fragments
+	// the hashes of their random-looking runs of fragmentLen bytes.
+	long      [][]byte
+	fragments map[uint64]struct{}
+	dir       *pathlib.Path
 }
 
 // Cleanup removes temporary files and wipes copies of the values.
@@ -74,6 +79,12 @@ func (p *Prepared) Cleanup() {
 		}
 	}
 	p.secrets = nil
+	for _, s := range p.long {
+		for i := range s {
+			s[i] = 0
+		}
+	}
+	p.long, p.fragments = nil, nil
 	for i := range p.Stdin {
 		p.Stdin[i] = 0
 	}
@@ -111,6 +122,7 @@ func Prepare(fs afero.Fs, def *types.Def, vals secret.Fields, opts Options) (*Pr
 	// Scrub secret fields, and every field of untyped values; leave
 	// usernames, endpoints and the like readable.
 	p := &Prepared{secrets: scrubForms(def, vals)}
+	p.long, p.fragments = scrubFragments(def, vals)
 	setVar := func(name, value string) {
 		p.Env = append(p.Env, name+"="+value)
 		p.Vars = append(p.Vars, name)
@@ -280,7 +292,109 @@ func (p *Prepared) Scrub(out []byte) []byte {
 	for _, s := range p.secrets {
 		out = bytes.ReplaceAll(out, s, []byte("[secret]"))
 	}
-	return out
+	return p.scrubPartial(out)
+}
+
+// Partial matching: output often shows part of a token, such as a debug
+// log's "Bearer ghp_abc...", ${T:0:20}, or one line of a multi-line value.
+// Any run of fragmentLen or more bytes of a value at least longValueLen
+// long is replaced. Only runs that look random count (no whitespace, and at
+// least two of upper case, lower case and digits), so ordinary words and
+// URLs inside a multi-line value don't blank out matching output.
+const (
+	fragmentLen  = 12
+	longValueLen = 16
+)
+
+func randomLooking(b []byte) bool {
+	var upper, lower, digit bool
+	for _, c := range b {
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			return false
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= '0' && c <= '9':
+			digit = true
+		}
+	}
+	n := 0
+	for _, has := range []bool{upper, lower, digit} {
+		if has {
+			n++
+		}
+	}
+	return n >= 2
+}
+
+func fragmentHash(b []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(b)
+	return h.Sum64()
+}
+
+// scrubFragments returns copies of the long secret values and the hashes
+// of their random-looking runs.
+func scrubFragments(def *types.Def, vals secret.Fields) ([][]byte, map[uint64]struct{}) {
+	var long [][]byte
+	frags := map[uint64]struct{}{}
+	for name, v := range vals {
+		if f, known := def.Fields[name]; known && !f.Secret {
+			continue
+		}
+		forms := [][]byte{bytes.TrimSpace(v.Bytes())}
+		if f, known := def.Fields[name]; known && f.Encoding == "base64" {
+			if dec, err := v.DecodeBase64(); err == nil {
+				forms = append(forms, bytes.TrimSpace(dec.Bytes()))
+			}
+		}
+		for _, b := range forms {
+			if len(b) < longValueLen {
+				continue
+			}
+			long = append(long, append([]byte(nil), b...))
+			for i := 0; i+fragmentLen <= len(b); i++ {
+				if w := b[i : i+fragmentLen]; randomLooking(w) {
+					frags[fragmentHash(w)] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(frags) == 0 {
+		return nil, nil
+	}
+	return long, frags
+}
+
+// scrubPartial replaces runs of output made of value fragments.
+func (p *Prepared) scrubPartial(out []byte) []byte {
+	if len(p.fragments) == 0 || len(out) < fragmentLen {
+		return out
+	}
+	var spans [][2]int
+	for i := 0; i+fragmentLen <= len(out); i++ {
+		if _, ok := p.fragments[fragmentHash(out[i:i+fragmentLen])]; !ok {
+			continue
+		}
+		if n := len(spans); n > 0 && spans[n-1][1] >= i {
+			spans[n-1][1] = i + fragmentLen
+		} else {
+			spans = append(spans, [2]int{i, i + fragmentLen})
+		}
+	}
+	if spans == nil {
+		return out
+	}
+	res := make([]byte, 0, len(out))
+	last := 0
+	for _, sp := range spans {
+		res = append(res, out[last:sp[0]]...)
+		res = append(res, "[secret]"...)
+		last = sp[1]
+	}
+	return append(res, out[last:]...)
 }
 
 // minScrubLen is the shortest value scrubbed: shorter ones would mangle
@@ -391,9 +505,17 @@ func (s *ScrubWriter) Write(b []byte) (int, error) {
 }
 
 // heldSuffix is the length of the longest end of buf that is the start of
-// a value form.
+// a value form, or that could be the start of a run of a long value.
 func (s *ScrubWriter) heldSuffix(buf []byte) int {
 	longest := 0
+	for _, v := range s.p.long {
+		for n := min(fragmentLen-1, len(buf)); n > longest; n-- {
+			if bytes.Contains(v, buf[len(buf)-n:]) {
+				longest = n
+				break
+			}
+		}
+	}
 	for _, form := range s.p.secrets {
 		for n := min(len(form)-1, len(buf)); n > longest; n-- {
 			if bytes.Equal(buf[len(buf)-n:], form[:n]) {
