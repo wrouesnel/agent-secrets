@@ -161,6 +161,9 @@ catalog:
 	if len(l.Entries) != 0 || len(l.AskOnly) != 2 {
 		t.Fatalf("%+v", l)
 	}
+	if l.AskOnly[0].IDs != "proxy/ha (home.example.com)" {
+		t.Errorf("group should name each entry's service: %q", l.AskOnly[0].IDs)
+	}
 	_, err = b.Find(catalog.Query{Type: "api-token", Service: "unifi.example.com"})
 	var ask *catalog.AskOnlyError
 	if !errors.As(err, &ask) || !strings.Contains(err.Error(), "adds unifi's credential to HTTPS requests to unifi.example.com") {

@@ -89,7 +89,7 @@ type findIn struct {
 }
 
 type queryIn struct {
-	Type    string `json:"type,omitempty"    jsonschema:"the most specific secret type that fits, such as github-pat, s3-credentials, api-token (see list_types)"`
+	Type    string `json:"type,omitempty"    jsonschema:"the most specific secret type that fits, such as github-pat, s3-credentials, api-token (see secret_types)"`
 	Service string `json:"service,omitempty" jsonschema:"host or service name, such as github.com"`
 	ID      string `json:"id,omitempty"      jsonschema:"a specific catalog entry id, to choose between ambiguous matches"`
 	Account string `json:"account,omitempty" jsonschema:"only entries for this username or account"`

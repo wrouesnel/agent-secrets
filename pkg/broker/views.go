@@ -48,7 +48,11 @@ func (b *Broker) ListCompact(typ, service, query string) *ListResult {
 			if _, ok := groups[e.AskOnly]; !ok {
 				notes = append(notes, e.AskOnly)
 			}
-			groups[e.AskOnly] = append(groups[e.AskOnly], e.ID)
+			id := e.ID
+			if e.Service != "" {
+				id += " (" + e.Service + ")"
+			}
+			groups[e.AskOnly] = append(groups[e.AskOnly], id)
 			continue
 		}
 		res.Entries = append(res.Entries, compact(e.Entry))
@@ -68,8 +72,9 @@ func compact(e *catalog.Entry) CompactEntry {
 	return CompactEntry{ID: e.ID, Type: e.Type, Service: e.Service, Description: desc, Broken: e.Broken, Note: e.Note}
 }
 
-// idPattern summarises ids: up to six are listed; beyond that, a shared
-// prefix ending at a "/" with "*", or the first five and a count.
+// idPattern summarises ids, each optionally followed by " (service)": up
+// to six are listed in full; beyond that, a shared prefix ending at a "/"
+// with "*", or the first five and a count.
 func idPattern(ids []string) string {
 	sorted := append([]string(nil), ids...)
 	sort.Strings(sorted)
@@ -81,7 +86,7 @@ func idPattern(ids []string) string {
 	for n < len(first) && n < len(last) && first[n] == last[n] {
 		n++
 	}
-	if i := strings.LastIndex(first[:n], "/"); i > 0 {
+	if i := strings.LastIndex(first[:n], "/"); i > 0 && !strings.Contains(first[:i], " ") {
 		return first[:i+1] + "*"
 	}
 	return strings.Join(sorted[:5], ", ") + fmt.Sprintf(", and %d more", len(sorted)-5)

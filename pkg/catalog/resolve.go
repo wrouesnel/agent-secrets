@@ -173,7 +173,7 @@ func (c *Catalog) Resolve(q Query) (*Resolution, error) {
 		return c.pick(q, "", c.mostSpecific(c.matching(func(e *Entry) bool { return c.servesQuery(e, q) })))
 	}
 	if _, ok := c.Types.Get(q.Type); !ok {
-		return nil, fmt.Errorf("unknown type %q; list_types shows the known ones", q.Type)
+		return nil, fmt.Errorf("unknown type %q; secret_types shows the known ones", q.Type)
 	}
 	chain := c.Types.Chain(q.Type)
 	if c.pinned[q.Type] {

@@ -599,7 +599,7 @@ func (b *Broker) RequestSecret(ctx context.Context, req SecretRequest) (*triage.
 	}
 	def, ok := b.Catalog.Types.Get(req.Type)
 	if !ok {
-		return nil, fmt.Errorf("unknown type %q; define it first (define_type) or use opaque", req.Type)
+		return nil, fmt.Errorf("unknown type %q; define it first (secret_types with define) or use opaque", req.Type)
 	}
 	if r, err := b.Catalog.Resolve(catalog.Query{Type: req.Type, Service: req.Service, Account: req.Account}); err == nil && r.Issued == req.Type {
 		return nil, fmt.Errorf("a %s for %q exists already (%s); use find_secret", req.Type, req.Service, r.Entry.ID)
