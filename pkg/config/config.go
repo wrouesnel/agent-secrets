@@ -6,6 +6,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -113,6 +114,9 @@ type CatalogConfig struct {
 	Entries  []EntryConfig `yaml:"entries"`
 	Hide     []MatchRule   `yaml:"hide"`
 	AskOnly  []AskOnlyRule `yaml:"ask_only"`
+	// Status marks entries as broken or adds a note to them, such as for a
+	// revoked token that hasn't been replaced.
+	Status []StatusRule `yaml:"status"`
 	// Unmatched is what happens to enumerated items that no rule matches:
 	// "opaque" (default) lists them as opaque entries, "ignore" drops them.
 	Unmatched string `yaml:"unmatched"`
@@ -122,6 +126,19 @@ type CatalogConfig struct {
 type MatchRule struct {
 	Backend string            `yaml:"backend"`
 	Match   map[string]string `yaml:"match"`
+}
+
+// StatusRule selects entries by id (a path.Match pattern, such as
+// "android-keystore/*") or by their items' attributes, and marks them.
+type StatusRule struct {
+	MatchRule `yaml:",inline"`
+	ID        string `yaml:"id"`
+	// Broken says the secret is known not to work. It is still listed and
+	// usable, with a warning, but loses to a working entry when a request
+	// matches both.
+	Broken bool `yaml:"broken"`
+	// Note is shown with the entry in list and find, and on exec.
+	Note string `yaml:"note"`
 }
 
 // AskOnlyRule lists matching items without any way to use them.
@@ -456,6 +473,21 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("catalog.entries[%d] needs an id and a type", i)
 		}
 		if err := backendKnown("catalog.entries["+e.ID+"]", e.Backend); err != nil {
+			return err
+		}
+	}
+	for i, r := range c.Catalog.Status {
+		what := fmt.Sprintf("catalog.status[%d]", i)
+		if r.ID == "" && len(r.Match) == 0 {
+			return fmt.Errorf("%s needs an id or a match", what)
+		}
+		if !r.Broken && r.Note == "" {
+			return fmt.Errorf("%s needs broken or a note", what)
+		}
+		if _, err := path.Match(r.ID, ""); err != nil {
+			return fmt.Errorf("%s: id pattern: %w", what, err)
+		}
+		if err := backendKnown(what, r.Backend); err != nil {
 			return err
 		}
 	}

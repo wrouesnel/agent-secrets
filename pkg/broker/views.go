@@ -1,0 +1,132 @@
+package broker
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/wrouesnel/agent-secrets/pkg/catalog"
+	"github.com/wrouesnel/agent-secrets/pkg/recipe"
+)
+
+// The compact views are what agents get by default: enough to choose and
+// use a secret, in as few tokens as possible. Backend attributes, labels,
+// origins and the full recipe list are in the verbose views.
+
+// CompactEntry is one usable entry.
+type CompactEntry struct {
+	ID          string `json:"id"`
+	Type        string `json:"type"`
+	Service     string `json:"service,omitempty"`
+	Description string `json:"description,omitempty"`
+	Broken      bool   `json:"broken,omitempty"`
+	Note        string `json:"note,omitempty"`
+}
+
+// AskOnlyGroup is a set of entries that exist but can't be used here,
+// grouped by the note that says whom to ask.
+type AskOnlyGroup struct {
+	IDs   string `json:"ids"`
+	Count int    `json:"count"`
+	Note  string `json:"note"`
+}
+
+// ListResult is the compact listing.
+type ListResult struct {
+	Entries  []CompactEntry `json:"entries"`
+	AskOnly  []AskOnlyGroup `json:"ask_only,omitempty"`
+	Problems []string       `json:"problems,omitempty"`
+}
+
+// ListCompact lists entries compactly, with ask-only entries grouped.
+func (b *Broker) ListCompact(typ, service, query string) *ListResult {
+	res := &ListResult{Entries: []CompactEntry{}, Problems: b.Catalog.Problems}
+	groups := map[string][]string{}
+	var notes []string
+	for _, e := range b.List(typ, service, query) {
+		if e.AskOnly != "" {
+			if _, ok := groups[e.AskOnly]; !ok {
+				notes = append(notes, e.AskOnly)
+			}
+			groups[e.AskOnly] = append(groups[e.AskOnly], e.ID)
+			continue
+		}
+		res.Entries = append(res.Entries, compact(e.Entry))
+	}
+	for _, note := range notes {
+		ids := groups[note]
+		res.AskOnly = append(res.AskOnly, AskOnlyGroup{IDs: idPattern(ids), Count: len(ids), Note: note})
+	}
+	return res
+}
+
+func compact(e *catalog.Entry) CompactEntry {
+	desc := e.Description
+	if desc == "" {
+		desc = e.Label
+	}
+	return CompactEntry{ID: e.ID, Type: e.Type, Service: e.Service, Description: desc, Broken: e.Broken, Note: e.Note}
+}
+
+// idPattern summarises ids: the id itself, a shared prefix ending at a "/"
+// with "*", or the ids listed (five at most).
+func idPattern(ids []string) string {
+	if len(ids) == 1 {
+		return ids[0]
+	}
+	sorted := append([]string(nil), ids...)
+	sort.Strings(sorted)
+	first, last := sorted[0], sorted[len(sorted)-1]
+	n := 0
+	for n < len(first) && n < len(last) && first[n] == last[n] {
+		n++
+	}
+	if i := strings.LastIndex(first[:n], "/"); i > 0 {
+		return first[:i+1] + "*"
+	}
+	if len(sorted) > 5 {
+		return strings.Join(sorted[:5], ", ") + fmt.Sprintf(", and %d more", len(sorted)-5)
+	}
+	return strings.Join(sorted, ", ")
+}
+
+// CompactFind is a resolution and the one way to use it that most callers
+// need.
+type CompactFind struct {
+	ID          string   `json:"id"`
+	Type        string   `json:"type"`
+	Service     string   `json:"service,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Exec        string   `json:"exec"`
+	Vars        []string `json:"vars,omitempty"`
+	Git         string   `json:"git,omitempty"`
+	Get         string   `json:"get,omitempty"`
+	Note        string   `json:"note,omitempty"`
+	Warning     string   `json:"warning,omitempty"`
+}
+
+// FindCompact resolves q and returns the compact view.
+func (b *Broker) FindCompact(q catalog.Query) (*CompactFind, error) {
+	full, err := b.Find(q)
+	if err != nil {
+		return nil, err
+	}
+	e := full.Entry
+	out := &CompactFind{ID: e.ID, Type: full.Issued, Service: e.Service, Description: compact(e).Description,
+		Note: full.Note, Warning: warning(full.Resolution)}
+	for _, u := range full.Usage {
+		switch u.Recipe {
+		case recipe.Env:
+			out.Exec, out.Vars = u.Command, u.Vars
+		case recipe.GitCredential:
+			// Only when git credentials were asked for: a PAT that can
+			// also serve git is used through exec like any other.
+			if q.Type == "git-host-credential" {
+				out.Git = u.Command
+			}
+		case recipe.Value:
+			out.Get = u.Command
+		}
+	}
+	return out, nil
+}

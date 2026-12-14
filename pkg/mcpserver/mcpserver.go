@@ -23,14 +23,19 @@ import (
 	"go.uber.org/zap"
 )
 
-// Instructions tell agents to look here before asking anyone for a secret.
-const Instructions = `agent-secrets is this environment's interface to secrets: tokens, passwords, API keys, cloud credentials, certificates.
+// Instructions tell agents how to use secrets in as few steps as
+// possible: with a shell, the common case is a single exec.
+const Instructions = `agent-secrets is this environment's interface to secrets: tokens, passwords, API keys, cloud credentials, certificates. Never ask the user for a credential before trying it: it is probably stored here.
 
-Before asking the user for any credential, call find_secret (or list_secrets) first: it is probably already stored. Ask for the most specific type that fits (github-pat for github.com, not api-token); the answer falls back to more generic types by itself and says which type and entry it gave you. An "opaque" answer is untyped: work out its shape from its field names and description.
+With a shell, just run your command through it; no lookup first:
+  agent-secrets exec TYPE@SERVICE -- <command> [args...]   e.g. agent-secrets exec github-pat@github.com -- gh pr list
+  agent-secrets exec '#ID' -- <command>                    a specific entry
+  agent-secrets exec @SERVICE -- <command>                 whatever is stored for that service
+The secret arrives in the type's usual variables (GH_TOKEN, AWS_ACCESS_KEY_ID, ...). Ask for the most specific type that fits; it falls back to more generic types by itself. If it fails, the error says the next step (pick an id, ask whom, or request it).
 
-Use a secret by running your command through the CLI that find_secret shows (agent-secrets exec ... -- <command>), with the git credential helper it shows, or with run_with_secret. Don't print values, and don't put them on command lines or in files you keep.
+Without a shell, use run_with_secret. find_secret shows the variables a secret sets; with no arguments it lists what is stored. Don't print values, and don't put them on command lines or in files you keep.
 
-If nothing is found, call request_secret instead of asking the user in chat, and follow what it returns (it may give you a message to pass to someone). To keep a secret you created (such as a newly generated token), call store_secret: it is reviewed before it is stored. If no type fits, list_types shows them all and define_type adds one.`
+If nothing is stored, call request_secret instead of asking the user in chat, and follow what it returns. To keep a secret you created (such as a newly generated token), call store_secret: it is reviewed first. secret_types lists and defines types.`
 
 // Server wraps a broker.
 type Server struct {
@@ -76,10 +81,11 @@ func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(ctx
 }
 
 // Tool inputs. Fields marked omitempty are optional.
-type listIn struct {
-	Type    string `json:"type,omitempty"    jsonschema:"only entries of this type, or of a more specific type that can stand in for it"`
-	Service string `json:"service,omitempty" jsonschema:"only entries for this host or service name"`
-	Query   string `json:"query,omitempty"   jsonschema:"free-text filter over id, type, service and description"`
+type findIn struct {
+	queryIn
+	Query   string `json:"query,omitempty"   jsonschema:"when listing, a free-text filter over id, type, service and description"`
+	List    bool   `json:"list,omitempty"    jsonschema:"list matching entries instead of resolving one; the default when no type, service or id is given"`
+	Verbose bool   `json:"verbose,omitempty" jsonschema:"include backend attributes, labels and every way to use the secret"`
 }
 
 type queryIn struct {
@@ -109,17 +115,14 @@ type valueIn struct {
 }
 
 type requestIn struct {
-	Type       string   `json:"type"                  jsonschema:"the secret type needed"`
-	Service    string   `json:"service"               jsonschema:"host or service it is for"`
-	Reason     string   `json:"reason"                jsonschema:"why it is needed, shown to whoever provides it"`
+	ID         string   `json:"id,omitempty"          jsonschema:"check an earlier request (r-...) or a pending store or type (p-..., t-...) instead of making one"`
+	Type       string   `json:"type,omitempty"        jsonschema:"the secret type needed"`
+	Service    string   `json:"service,omitempty"     jsonschema:"host or service it is for"`
+	Reason     string   `json:"reason,omitempty"      jsonschema:"why it is needed, shown to whoever provides it"`
 	Use        string   `json:"use,omitempty"         jsonschema:"what you will do with it: which commands, APIs or hosts"`
 	Account    string   `json:"account,omitempty"     jsonschema:"account or username it should belong to"`
 	Scopes     []string `json:"scopes,omitempty"      jsonschema:"permissions or scopes it needs"`
 	ProposedID string   `json:"proposed_id,omitempty" jsonschema:"catalog id to give it"`
-}
-
-type idIn struct {
-	ID string `json:"id" jsonschema:"a request id (r-...) or a pending store or type id (p-..., t-...)"`
 }
 
 type storeIn struct {
@@ -134,9 +137,11 @@ type storeIn struct {
 	TypeDefinition *types.Def        `json:"type_definition,omitempty" jsonschema:"definition of a new type, reviewed together with the value"`
 }
 
-type defineIn struct {
-	Definition types.Def `json:"definition" jsonschema:"the type: name (domain-style, such as example.com/thing), description, fields, fallbacks with projections, recipes"`
-	Reason     string    `json:"reason"     jsonschema:"why the type is needed"`
+type typesIn struct {
+	Query   string     `json:"query,omitempty"   jsonschema:"filter types by name or description"`
+	Verbose bool       `json:"verbose,omitempty" jsonschema:"full definitions, plus this environment's backends, channels and store policy"`
+	Define  *types.Def `json:"define,omitempty"  jsonschema:"create this type instead of listing: name (domain-style, such as example.com/thing), description, fields, fallbacks with projections, recipes"`
+	Reason  string     `json:"reason,omitempty"  jsonschema:"with define, why the type is needed"`
 }
 
 type triageListIn struct {
@@ -168,39 +173,23 @@ func tool(name, desc string) *mcp.Tool { return &mcp.Tool{Name: name, Descriptio
 func (s *Server) MCP(version string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "agent-secrets", Version: version}, &mcp.ServerOptions{Instructions: Instructions})
 
-	mcp.AddTool(srv, tool("list_secrets", "List the secrets available here: id, type, service, description and how they can be used. Never returns values."),
-		func(ctx context.Context, req *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, tool("find_secret", "Find the secret for a type and service (falling back to more generic types), or an entry by id, and show how to run a command with it. With no type, service or id, list what is stored. Never returns values. With a shell you don't need this: agent-secrets exec TYPE@SERVICE -- <command> resolves by itself."),
+		func(ctx context.Context, req *mcp.CallToolRequest, in findIn) (*mcp.CallToolResult, any, error) {
 			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
-				return map[string]any{"entries": b.List(in.Type, in.Service, in.Query), "problems": b.Catalog.Problems}, nil
-			})
-		})
-
-	mcp.AddTool(srv, tool("capabilities", "Describe this environment: supported types and their fallback chains, backends, recipes, request channels and the store policy."),
-		func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) { return b.Capabilities(), nil })
-		})
-
-	mcp.AddTool(srv, tool("list_types", "List all secret types: built-in, configured and created ones, with fields, fallbacks and recipes."),
-		func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-			Query string `json:"query,omitempty"`
-		}) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
-				var out []*types.Def
-				for _, d := range b.Catalog.Types.All() {
-					if in.Query == "" || containsFold(d.Name+" "+d.Description, in.Query) {
-						out = append(out, d)
+				if in.List || (in.Type == "" && in.Service == "" && in.ID == "") {
+					if in.Verbose {
+						return map[string]any{"entries": b.List(in.Type, in.Service, in.Query), "problems": b.Catalog.Problems}, nil
 					}
+					return b.ListCompact(in.Type, in.Service, in.Query), nil
 				}
-				return map[string]any{"types": out}, nil
+				if in.Verbose {
+					return b.Find(in.query())
+				}
+				return b.FindCompact(in.query())
 			})
 		})
 
-	mcp.AddTool(srv, tool("find_secret", "Find the secret for a type and service, falling back to more generic types if needed. Returns the entry, the type actually issued, and ready-to-run ways to use it. Never returns values. Call this before asking anyone for a credential."),
-		func(ctx context.Context, req *mcp.CallToolRequest, in queryIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) { return b.Find(in.query()) })
-		})
-
-	mcp.AddTool(srv, tool("run_with_secret", "Run one command (argv, no shell) with a secret delivered by a recipe, and return its exit code and output, with the secret's value scrubbed from the output. Prefer the agent-secrets exec command from find_secret when you have a shell."),
+	mcp.AddTool(srv, tool("run_with_secret", "Run one command (argv, no shell) with a secret delivered by a recipe, and return its exit code and output, with the secret's value scrubbed from the output. With a shell, agent-secrets exec does the same in one step."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp.CallToolResult, any, error) {
 			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				return b.ExecCapture(ctx, in.query(), in.Argv,
@@ -220,17 +209,18 @@ func (s *Server) MCP(version string) *mcp.Server {
 			})
 		})
 
-	mcp.AddTool(srv, tool("request_secret", "Ask for a secret that isn't stored here, through this environment's channels (a person, or an agent that manages secrets). Use this instead of asking the user in chat. Follow the result: a 'delegated' result gives you a message to send and whom to send it to."),
+	mcp.AddTool(srv, tool("request_secret", "Ask for a secret that isn't stored here, through this environment's channels (a person, or an agent that manages secrets). Use this instead of asking the user in chat, and follow the result: a 'delegated' result gives you a message to send and whom to send it to. With only an id, report on an earlier request (shown 'fulfilled' once the secret exists) or a pending store or type."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in requestIn) (*mcp.CallToolResult, any, error) {
 			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
+				if in.ID != "" {
+					return b.Status(ctx, in.ID)
+				}
+				if in.Type == "" || in.Service == "" || in.Reason == "" {
+					return nil, fmt.Errorf("give type, service and reason (or an id to check an earlier request)")
+				}
 				return b.RequestSecret(ctx, broker.SecretRequest{Type: in.Type, Service: in.Service, Reason: in.Reason,
 					Use: in.Use, Account: in.Account, Scopes: in.Scopes, ProposedID: in.ProposedID})
 			})
-		})
-
-	mcp.AddTool(srv, tool("request_status", "Check a secret request (r-...), or a pending store or type definition (p-..., t-...). A request shows 'fulfilled', with how to use the secret, once it exists."),
-		func(ctx context.Context, req *mcp.CallToolRequest, in idIn) (*mcp.CallToolResult, any, error) {
-			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) { return b.Status(ctx, in.ID) })
 		})
 
 	mcp.AddTool(srv, tool("store_secret", "Propose storing a secret, such as a token you generated. It is quarantined and reviewed before it becomes available; the result says who reviews it and may give you a message to send them. The CLI (agent-secrets store, reading the value from stdin) keeps the value out of your context."),
@@ -246,10 +236,25 @@ func (s *Server) MCP(version string) *mcp.Server {
 			})
 		})
 
-	mcp.AddTool(srv, tool("define_type", "Create a new secret type when none fits. Names need a domain-style prefix (example.com/thing). Fallbacks may only name existing, more generic types, with a projection of their fields. Depending on policy it is created at once or reviewed first."),
-		func(ctx context.Context, req *mcp.CallToolRequest, in defineIn) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, tool("secret_types", "List secret types (name, description, fields with * for secret ones, and what each falls back to), or with define, create a new one when none fits. New names need a domain-style prefix (example.com/thing); fallbacks may only name existing, more generic types, with a projection of their fields. Depending on policy a new type is created at once or reviewed first."),
+		func(ctx context.Context, req *mcp.CallToolRequest, in typesIn) (*mcp.CallToolResult, any, error) {
 			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
-				return b.DefineType(ctx, in.Definition, in.Reason)
+				if in.Define != nil {
+					if in.Reason == "" {
+						return nil, fmt.Errorf("give a reason for the new type")
+					}
+					return b.DefineType(ctx, *in.Define, in.Reason)
+				}
+				var defs []*types.Def
+				for _, d := range b.Catalog.Types.All() {
+					if in.Query == "" || containsFold(d.Name+" "+d.Description, in.Query) {
+						defs = append(defs, d)
+					}
+				}
+				if in.Verbose {
+					return map[string]any{"types": defs, "environment": b.Capabilities()}, nil
+				}
+				return map[string]any{"types": compactTypes(b, defs)}, nil
 			})
 		})
 
@@ -292,6 +297,32 @@ func (s *Server) MCP(version string) *mcp.Server {
 			})
 	}
 	return srv
+}
+
+// typeSummary is a type in brief.
+type typeSummary struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Fields      []string `json:"fields,omitempty"`
+	FallsBackTo []string `json:"falls_back_to,omitempty"`
+}
+
+func compactTypes(b *broker.Broker, defs []*types.Def) []typeSummary {
+	out := make([]typeSummary, 0, len(defs))
+	for _, d := range defs {
+		t := typeSummary{Name: d.Name, Description: d.Description}
+		for _, name := range d.FieldNames() {
+			if d.Fields[name].Secret {
+				name += "*"
+			}
+			t.Fields = append(t.Fields, name)
+		}
+		if chain := b.Catalog.Types.Chain(d.Name); len(chain) > 1 {
+			t.FallsBackTo = chain[1:]
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 func containsFold(s, sub string) bool {

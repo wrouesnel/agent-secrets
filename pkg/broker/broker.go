@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -363,13 +364,51 @@ func (b *Broker) Exec(ctx context.Context, q catalog.Query, argv []string, opts 
 		return 0, err
 	}
 	defer p.Cleanup()
-	return recipe.Run(ctx, argv, p, cwd, stdio, false)
+	if w := warning(r); w != "" && stdio.Err != nil {
+		fmt.Fprintf(stdio.Err, "agent-secrets: %s\n", w)
+	}
+	// Output going to a terminal is a person watching, and the command may
+	// need the terminal itself (prompts, colour, pagers), so it passes
+	// through. Anything else, such as an agent's shell capturing it, is
+	// scrubbed as it streams.
+	var scrubbers []*recipe.ScrubWriter
+	wrap := func(w io.Writer) io.Writer {
+		if w == nil || isTerminal(w) {
+			return w
+		}
+		sw := p.ScrubWriter(w)
+		scrubbers = append(scrubbers, sw)
+		return sw
+	}
+	stdio.Out, stdio.Err = wrap(stdio.Out), wrap(stdio.Err)
+	code, err := recipe.Run(ctx, argv, p, cwd, stdio, false)
+	for _, sw := range scrubbers {
+		if cerr := sw.Close(); err == nil && cerr != nil {
+			err = cerr
+		}
+	}
+	return code, err
+}
+
+// isTerminal reports whether w is a terminal (a character device other
+// than the null device).
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	return f.Name() != os.DevNull
 }
 
 // CaptureResult is a scrubbed command result.
 type CaptureResult struct {
 	ExitCode  int      `json:"exit_code"`
 	TimedOut  bool     `json:"timed_out,omitempty"`
+	Warning   string   `json:"warning,omitempty"`
 	Stdout    string   `json:"stdout"`
 	Stderr    string   `json:"stderr"`
 	Truncated bool     `json:"truncated,omitempty"`
@@ -404,7 +443,7 @@ func (b *Broker) ExecCapture(ctx context.Context, q catalog.Query, argv []string
 		return nil, err
 	}
 	res := &CaptureResult{ExitCode: code, Entry: r.Entry.ID, Issued: r.Issued, Vars: p.Vars,
-		TimedOut: errors.Is(runCtx.Err(), context.DeadlineExceeded)}
+		TimedOut: errors.Is(runCtx.Err(), context.DeadlineExceeded), Warning: warning(r)}
 	so, tso := out.Bytes()
 	se, tse := errb.Bytes()
 	so, se = p.Scrub(so), p.Scrub(se)
@@ -416,6 +455,21 @@ func (b *Broker) ExecCapture(ctx context.Context, q catalog.Query, argv []string
 	}
 	res.Stdout, res.Stderr = string(so), string(se)
 	return res, nil
+}
+
+// warning says whether a resolved secret is marked broken or has a note.
+func warning(r *catalog.Resolution) string {
+	switch {
+	case r == nil || r.Entry == nil:
+		return ""
+	case r.Entry.Broken && r.Entry.Note != "":
+		return fmt.Sprintf("%s is marked broken: %s", r.Entry.ID, r.Entry.Note)
+	case r.Entry.Broken:
+		return fmt.Sprintf("%s is marked broken; expect it to fail", r.Entry.ID)
+	case r.Entry.Note != "":
+		return fmt.Sprintf("note on %s: %s", r.Entry.ID, r.Entry.Note)
+	}
+	return ""
 }
 
 func firstArg(argv []string) string {

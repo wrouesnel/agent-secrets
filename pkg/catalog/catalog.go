@@ -5,6 +5,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -37,7 +38,11 @@ type Entry struct {
 	Fields      map[string]FieldSource `json:"fields"`
 	// AskOnly, when set, means the entry is listed but can't be used here;
 	// the note says whom to ask.
-	AskOnly      string `json:"ask_only,omitempty"`
+	AskOnly string `json:"ask_only,omitempty"`
+	// Broken marks a secret known not to work; Note says more. Both come
+	// from status rules.
+	Broken       bool   `json:"broken,omitempty"`
+	Note         string `json:"note,omitempty"`
 	ValueAllowed bool   `json:"value_allowed,omitempty"`
 	// Origin says how the entry was found: a rule, self-described, config
 	// or unmatched.
@@ -148,7 +153,36 @@ func Build(ctx context.Context, cfg *config.Config, backends map[string]backend.
 	}
 
 	sort.Slice(c.Entries, func(i, j int) bool { return c.Entries[i].ID < c.Entries[j].ID })
+	for _, e := range c.Entries {
+		for _, r := range cfg.Catalog.Status {
+			if statusMatches(r, e) {
+				e.Broken = e.Broken || r.Broken
+				if r.Note != "" {
+					e.Note = r.Note
+				}
+			}
+		}
+	}
 	return c, nil
+}
+
+// statusMatches reports whether a status rule selects e: by id pattern,
+// and by the attributes of any of its backend items.
+func statusMatches(r config.StatusRule, e *Entry) bool {
+	if r.ID != "" {
+		if ok, _ := path.Match(r.ID, e.ID); !ok {
+			return false
+		}
+	}
+	if len(r.Match) == 0 {
+		return r.Backend == "" || r.Backend == e.Backend
+	}
+	for _, f := range e.Fields {
+		if f.Ref != nil && ruleMatches(r.MatchRule, e.Backend, f.Ref) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys[V any](m map[string]V) []string {

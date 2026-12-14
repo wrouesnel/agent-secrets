@@ -111,8 +111,9 @@ func (c *McpCmd) Run(ctx context.Context, a *App) error {
 type ListCmd struct {
 	Type    string `help:"Only this type, or types that can stand in for it."`
 	Service string `help:"Only this service or host."`
-	Query   string `arg:""                                                    help:"Free-text filter." optional:""`
-	JSON    bool   `help:"Print JSON."                                        name:"json"`
+	Query   string `arg:""                                                              help:"Free-text filter." optional:""`
+	JSON    bool   `help:"Print JSON."                                                  name:"json"`
+	Verbose bool   `help:"Print every entry in full, with backend attributes, as JSON." short:"v"`
 }
 
 func (c *ListCmd) Run(ctx context.Context, a *App) error {
@@ -120,29 +121,41 @@ func (c *ListCmd) Run(ctx context.Context, a *App) error {
 	if err != nil {
 		return err
 	}
-	entries := b.List(c.Type, c.Service, c.Query)
+	if c.Verbose {
+		return a.json(map[string]any{"entries": b.List(c.Type, c.Service, c.Query), "problems": b.Catalog.Problems})
+	}
+	res := b.ListCompact(c.Type, c.Service, c.Query)
 	if c.JSON {
-		return a.json(map[string]any{"entries": entries, "problems": b.Catalog.Problems})
+		return a.json(res)
 	}
-	w := tabwriter.NewWriter(a.StdOut, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tTYPE\tSERVICE\tFIELDS\tDESCRIPTION")
-	for _, e := range entries {
+	// One tab-separated line per entry: no padding, which for long ids
+	// would cost more than the content.
+	for _, e := range res.Entries {
 		desc := e.Description
-		if desc == "" {
-			desc = e.Label
+		switch {
+		case e.Broken && e.Note != "":
+			desc = "(broken: " + e.Note + ") " + desc
+		case e.Broken:
+			desc = "(broken) " + desc
+		case e.Note != "":
+			desc = "(" + e.Note + ") " + desc
 		}
-		if e.AskOnly != "" {
-			desc = "(ask only) " + e.AskOnly
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", e.ID, e.Type, e.Service, strings.Join(e.FieldNames(), ","), desc)
+		fmt.Fprintf(a.StdOut, "%s\t%s\t%s\t%s\n", e.ID, e.Type, e.Service, desc)
 	}
-	return w.Flush()
+	for _, g := range res.AskOnly {
+		fmt.Fprintf(a.StdOut, "# ask only: %s (%d): %s\n", g.IDs, g.Count, g.Note)
+	}
+	for _, p := range res.Problems {
+		fmt.Fprintf(a.StdErr, "problem: %s\n", p)
+	}
+	return nil
 }
 
 // FindCmd resolves a reference.
 type FindCmd struct {
-	Ref     string `arg:""                                            help:"TYPE@SERVICE, TYPE#ID, #ID or TYPE"`
+	Ref     string `arg:""                                                   help:"TYPE@SERVICE, TYPE#ID, #ID or TYPE"`
 	Account string `help:"Only entries for this account or username."`
+	Verbose bool   `help:"Show the entry in full, with every way to use it." short:"v"`
 }
 
 func (c *FindCmd) Run(ctx context.Context, a *App) error {
@@ -155,7 +168,14 @@ func (c *FindCmd) Run(ctx context.Context, a *App) error {
 		return err
 	}
 	q.Account = c.Account
-	res, err := b.Find(q)
+	if c.Verbose {
+		res, err := b.Find(q)
+		if err != nil {
+			return err
+		}
+		return a.json(res)
+	}
+	res, err := b.FindCompact(q)
 	if err != nil {
 		return err
 	}

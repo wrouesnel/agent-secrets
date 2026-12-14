@@ -167,8 +167,10 @@ func (c *Catalog) Resolve(q Query) (*Resolution, error) {
 		return &Resolution{Requested: q.Type, Issued: issued, Entry: e, Backend: e.Backend, FallbackPath: []string{issued}}, nil
 	}
 	if q.Type == "" {
-		// Any type for this service.
-		return c.pick(q, "", c.matching(func(e *Entry) bool { return c.servesQuery(e, q) }))
+		// Any type for this service. Where two entries are the same account
+		// as different types, such as a GitHub PAT and the git credential
+		// for github.com, the more specific type answers.
+		return c.pick(q, "", c.mostSpecific(c.matching(func(e *Entry) bool { return c.servesQuery(e, q) })))
 	}
 	if _, ok := c.Types.Get(q.Type); !ok {
 		return nil, fmt.Errorf("unknown type %q; list_types shows the known ones", q.Type)
@@ -227,6 +229,50 @@ func usable(es []*Entry) []*Entry {
 	return out
 }
 
+// mostSpecific drops each entry that another entry for the same account
+// can stand in for, being of a more specific type.
+func (c *Catalog) mostSpecific(es []*Entry) []*Entry {
+	var out []*Entry
+	for _, a := range es {
+		covered := false
+		for _, b := range es {
+			if b != a && b.AskOnly == "" && b.Type != a.Type && c.Types.Generalizes(b.Type, a.Type) &&
+				account(a) != "" && account(a) == account(b) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// account is the entry's literal username, if it has one.
+func account(e *Entry) string {
+	for _, f := range []string{"username", "user"} {
+		if src, ok := e.Fields[f]; ok && src.IsLiteral {
+			return src.Literal
+		}
+	}
+	return ""
+}
+
+// working drops broken entries when a working one is among them.
+func working(es []*Entry) []*Entry {
+	var out []*Entry
+	for _, e := range es {
+		if !e.Broken {
+			out = append(out, e)
+		}
+	}
+	if len(out) == 0 {
+		return es
+	}
+	return out
+}
+
 func (c *Catalog) matching(pred func(*Entry) bool) []*Entry {
 	var out []*Entry
 	for _, e := range c.Entries {
@@ -238,7 +284,7 @@ func (c *Catalog) matching(pred func(*Entry) bool) []*Entry {
 }
 
 func (c *Catalog) pick(q Query, issued string, cands []*Entry) (*Resolution, error) {
-	use := usable(cands)
+	use := working(usable(cands))
 	switch len(use) {
 	case 0:
 		if len(cands) > 0 {

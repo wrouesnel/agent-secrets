@@ -54,23 +54,29 @@ rather than attacks:
 
 ## Tool interface (MCP)
 
-The server's MCP `instructions` say, in effect: *before asking the user for any
-credential, token, password or key, call `find_secret` or `list_secrets`; if
-it's missing, call `request_secret` instead of asking the user in chat.* That
-instruction is the main behavioural change the project exists for.
+The server's MCP `instructions` say, in effect: *never ask the user for a
+credential before trying it; with a shell, just run
+`agent-secrets exec TYPE@SERVICE -- <command>`, and if that fails, the error
+says the next step; if it's missing, call `request_secret` instead of asking
+the user in chat.* That instruction is the main behavioural change the
+project exists for. It leads with `exec` because, in clients that defer MCP
+tools, a lookup first costs two calls and a few hundred tokens before any
+use, and `exec` resolves by itself.
+
+Outputs are compact by default, since every byte lands in an agent's
+context: listing gives `id`, `type`, `service` and `description` per entry,
+with ask-only entries grouped by their note, and finding gives the entry,
+the issued type, the `exec` command and the variables it sets. `verbose`
+gives the full forms below.
 
 | Tool | Input | Returns |
 |---|---|---|
-| `list_secrets` | optional `type`, `service`, `query` | Catalog entries: `id`, `type`, `service`, `aliases`, `description`, `backend`, field sources, `origin` and available `recipes`, plus any catalog `problems`. Never values. Hidden entries are omitted; "ask-only" entries are listed with an `ask_only` note saying whom to ask, and no recipes. |
-| `capabilities` | none | `version: 1`, the environment name, its supported types with their fallback chains, pinned types, backends with their capabilities, recipes, request channels and the store and type policies. |
-| `find_secret` | any of `type`, `service` (host or service name), `id`, `account` | The resolution result (below): the entry chosen, `requested_type`, `issued_type`, `fallback_path`, `backend`, a `note` when it fell back, the issued fields, and ready-to-run usage for each recipe. No value. |
-| `run_with_secret` | the same query as `find_secret`, plus `argv` (array), optional `recipe` (`env`, `file` or `stdin`), `env`, `stdin_field`, `cwd`, `timeout_seconds` (default 300) | Runs one command with the secret delivered by the recipe and returns `exit_code`, `stdout` and `stderr` (the last 64 KiB of each), the entry, the issued type and the variables set. Values of 4 bytes or more, and their base64 forms, are replaced by `[secret]` in the output. A run stopped by the timeout reports `timed_out`. No shell. |
+| `find_secret` | any of `type`, `service` (host or service name), `id`, `account`; `list` with optional `query`; `verbose` | With a type, service or id: the resolution (below). Compact: `id`, issued `type`, `service`, `description`, the `exec` command, its `vars`, a `note` when it fell back, a `warning` for a broken entry, a `git` helper line when git credentials were asked for, and a `get` line where values may be returned. Verbose: the entry with field sources, `requested_type`, `issued_type`, `fallback_path`, `backend`, the issued fields and usage for each recipe. With none of them, or `list`: the catalog. Compact: `id`, `type`, `service`, `description` (or label), `broken` and `note`, with ask-only entries grouped as `ids` (a pattern such as `android-keystore/*`), `count` and `note`, plus any `problems`. Verbose: every entry with its field sources, origin and recipes. Never values; hidden entries are omitted. |
+| `run_with_secret` | the same query as `find_secret`, plus `argv` (array), optional `recipe` (`env`, `file` or `stdin`), `env`, `stdin_field`, `cwd`, `timeout_seconds` (default 300) | Runs one command with the secret delivered by the recipe and returns `exit_code`, `stdout` and `stderr` (the last 64 KiB of each), the entry, the issued type and the variables set, and a `warning` for a broken entry. Values of 4 bytes or more, and their encoded forms, are replaced by `[secret]` in the output. A run stopped by the timeout reports `timed_out`. No shell. |
 | `get_secret_value` | the same query as `find_secret`, plus optional `field` | The raw value, **only** if the entry or backend allows `value` delivery. Otherwise an error naming the recipes that are allowed. `field` is needed when the type has more than one secret field. |
-| `request_secret` | `type`, `service`, `reason`, optional `use`, `account`, `scopes`, `proposed_id` | A request record: an `r-...` id, its status and each channel's result, including what to tell the user or the message to pass on. It refuses if a secret of that type for that service exists already. |
+| `request_secret` | `type`, `service`, `reason`, optional `use`, `account`, `scopes`, `proposed_id`; or only `id` (`r-...`, `p-...` or `t-...`) | A request record: an `r-...` id, its status and each channel's result, including what to tell the user or the message to pass on. It refuses if a secret of that type for that service exists already. With an `id`: the status of that request, store or type; a request shows `fulfilled`, with how to use the secret, once a matching secret exists. |
 | `store_secret` | `type`, `service`, `reason`, `fields` (values), optional `use`, `proposed_id`, `description`, `attributes`, `type_definition` | A pending `p-...` record and the reviewer channel's result. The value is quarantined, not catalogued, until triage approves it (see "Store triage"). If `type` doesn't exist yet, `type_definition` is required and is reviewed with the value. |
-| `list_types` | optional `query` | All types known here: built-in, configured and created, with fields, fallbacks, projections and recipes. |
-| `define_type` | `definition` (`name`, `description`, `fields`, `fallbacks` with projections, optional `recipes`), `reason` | A `t-...` record: the type created, or pending, according to the type policy (see "Defining new types"). |
-| `request_status` | `id` (`r-...`, `p-...` or `t-...`) | Status of a request, store or type. A request shows `fulfilled`, with how to use the secret, once a matching secret exists. |
+| `secret_types` | optional `query`, `verbose`; or `define` (`name`, `description`, `fields`, `fallbacks` with projections, optional `recipes`) with `reason` | Types known here. Compact: `name`, `description`, `fields` (secret ones marked `*`) and `falls_back_to`. Verbose: full definitions, plus the environment: its supported types and chains, backends and their capabilities, recipes, channels and store and type policies. With `define`: a `t-...` record, the type created or pending according to the type policy (see "Defining new types"). |
 
 A request's status is `pending`, `delegated`, `notified`, `stored`,
 `declined`, `expired` or, once the secret is there, `fulfilled`. Channels are
@@ -100,7 +106,11 @@ agent-secrets store --type api-token --service api.example.com --reason "..." < 
 
 A secret reference is `TYPE@SERVICE`, `TYPE#ID`, `#ID`, `TYPE` or `@SERVICE`.
 `exec` runs its command without a shell, so a variable the recipe sets is only
-expanded by a shell the command starts itself. The CLI and MCP server share
+expanded by a shell the command starts itself. Its output is scrubbed of the
+secret's values as it streams, unless it is going to a terminal: a person
+there may need the command's prompts, colour or pager, while an agent's shell
+captures output through a pipe. A held-back tail only waits while it could
+still be the start of a value. The CLI and MCP server share
 one resolver and one config, so the answer is the same either way. The CLI is
 also how the human or the triage agent administers the server (`list`,
 `check-config`, `types`, `triage ...`).
@@ -293,7 +303,7 @@ policy, unless `types.create` is `deny`, which refuses it.
 or all of its entries, for example `proxy` (the backend returns a placeholder
 plus `HTTPS_PROXY` settings and injects the real value in transit), or
 `wrapper` (run the command through an existing tool such as `op run` or a
-site script). These would appear in `list_secrets` and `find_secret` like any
+site script). These would appear in `find_secret` like any
 other recipe, and the server would pass them through without knowing how they
 work. None is built yet.
 
@@ -492,6 +502,13 @@ catalog:
   ask_only:
     - match: {service: gpg-passphrase}
       note: "Used only by the signing helper. Ask the secret manager."
+  # Marks entries, by id pattern or attributes, as broken or adds a note.
+  # They stay usable; the note shows in list and find and as a warning on
+  # exec, and a broken entry loses to a working one when both match.
+  status:
+    - id: "home-assistant/*"
+      broken: true
+      note: "Token revoked; not replaced."
   # Items no rule matches: opaque (default) or ignore.
   unmatched: opaque
 
@@ -566,7 +583,7 @@ writes a catalogued entry directly when the policy is `triage`:
    `agent-secrets triage gc`). Quarantined values with no pending record are
    deleted too. Decided records are removed once they're older than
    `quarantine_ttl`; the audit log keeps the history.
-5. **Status.** The requester polls `request_status(id)`, or is told by the
+5. **Status.** The requester polls `request_secret(id)`, or is told by the
    reviewer.
 
 Policy `deny` refuses all stores; `direct` approves at once and writes

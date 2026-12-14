@@ -362,3 +362,55 @@ func WriteCredential(w io.Writer, username, password string) error {
 	_, err := fmt.Fprintf(w, "username=%s\npassword=%s\n", username, password)
 	return err
 }
+
+// ScrubWriter scrubs a stream as it passes through: complete values are
+// replaced as in Scrub, and output that could be the start of a value is
+// held back until the next write shows whether it is one. Close flushes
+// what is held.
+type ScrubWriter struct {
+	p       *Prepared
+	w       io.Writer
+	pending []byte
+}
+
+// ScrubWriter returns a writer that scrubs p's values from what it passes
+// to w.
+func (p *Prepared) ScrubWriter(w io.Writer) *ScrubWriter { return &ScrubWriter{p: p, w: w} }
+
+func (s *ScrubWriter) Write(b []byte) (int, error) {
+	buf := s.p.Scrub(append(s.pending, b...))
+	hold := s.heldSuffix(buf)
+	out := buf[:len(buf)-hold]
+	s.pending = append([]byte(nil), buf[len(buf)-hold:]...)
+	if len(out) > 0 {
+		if _, err := s.w.Write(out); err != nil {
+			return 0, err
+		}
+	}
+	return len(b), nil
+}
+
+// heldSuffix is the length of the longest end of buf that is the start of
+// a value form.
+func (s *ScrubWriter) heldSuffix(buf []byte) int {
+	longest := 0
+	for _, form := range s.p.secrets {
+		for n := min(len(form)-1, len(buf)); n > longest; n-- {
+			if bytes.Equal(buf[len(buf)-n:], form[:n]) {
+				longest = n
+				break
+			}
+		}
+	}
+	return longest
+}
+
+// Close writes what is held back.
+func (s *ScrubWriter) Close() error {
+	if len(s.pending) == 0 {
+		return nil
+	}
+	_, err := s.w.Write(s.pending)
+	s.pending = nil
+	return err
+}

@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -100,9 +102,40 @@ func TestTools(t *testing.T) {
 		t.Fatal("instructions missing")
 	}
 
+	wantTools := []string{"find_secret", "get_secret_value", "request_secret", "run_with_secret", "secret_types", "store_secret"}
+	var names []string
+	for _, tl := range tools.Tools {
+		names = append(names, tl.Name)
+	}
+	sort.Strings(names)
+	if strings.Join(names, ",") != strings.Join(wantTools, ",") {
+		t.Errorf("tools %v, want %v", names, wantTools)
+	}
+
 	out, ok := h.call("find_secret", map[string]any{"type": "api-token", "service": "github.com"})
-	if !ok || out["issued_type"] != "api-token" {
+	if !ok || out["type"] != "api-token" || out["id"] != "github" || !strings.Contains(out["exec"].(string), "exec") {
 		t.Fatalf("%v", out)
+	}
+	if _, has := out["entry"]; has {
+		t.Errorf("compact find has the full entry: %v", out)
+	}
+	if out, ok := h.call("find_secret", map[string]any{"type": "api-token", "service": "github.com", "verbose": true}); !ok ||
+		out["entry"].(map[string]any)["fields"] == nil {
+		t.Errorf("verbose find: %v", out)
+	}
+
+	// No arguments lists, compactly.
+	out, ok = h.call("find_secret", map[string]any{})
+	if !ok || len(out["entries"].([]any)) == 0 {
+		t.Fatalf("list: %v", out)
+	}
+	if e := out["entries"].([]any)[0].(map[string]any); e["fields"] != nil || e["backend"] != nil {
+		t.Errorf("compact list has attributes: %v", e)
+	}
+
+	out, ok = h.call("secret_types", map[string]any{"query": "github"})
+	if !ok || !strings.Contains(fmt.Sprint(out["types"]), "falls_back_to") {
+		t.Errorf("secret_types: %v", out)
 	}
 	raw, _ := json.Marshal(out)
 	if strings.Contains(string(raw), "ghp_secretvalue") {
@@ -126,6 +159,12 @@ func TestTools(t *testing.T) {
 	out, ok = h.call("request_secret", map[string]any{"type": "api-token", "service": "api.example.com", "reason": "deploy"})
 	if !ok || out["status"] != "delegated" {
 		t.Fatalf("%v", out)
+	}
+	if st, ok := h.call("request_secret", map[string]any{"id": out["id"]}); !ok || st["request"].(map[string]any)["status"] != "delegated" {
+		t.Errorf("status by id: %v", st)
+	}
+	if bad, ok := h.call("request_secret", map[string]any{"type": "api-token"}); ok {
+		t.Errorf("request without service and reason accepted: %v", bad)
 	}
 	results := out["results"].([]any)
 	msg := results[0].(map[string]any)["message"].(string)
@@ -172,7 +211,7 @@ func TestStoreAndTriageOverMCP(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 	out, ok = agent.call("find_secret", map[string]any{"type": "api-token", "service": "widgets.example.com"})
-	if !ok || out["entry"].(map[string]any)["id"] != "widgets" || out["entry"].(map[string]any)["type"] != "example.com/widget-key" {
+	if !ok || out["id"] != "widgets" || out["type"] != "api-token" {
 		t.Fatalf("%v", out)
 	}
 }

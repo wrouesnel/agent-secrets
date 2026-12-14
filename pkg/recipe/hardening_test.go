@@ -135,3 +135,29 @@ func TestFileRecipeUsesRuntimeDir(t *testing.T) {
 		}
 	}
 }
+
+func TestScrubWriterAcrossWrites(t *testing.T) {
+	p, err := Prepare(osFs, def("api-token"), secret.Fields{"token": secret.FromString("tok-ABCDEFGH")}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Cleanup()
+	var out strings.Builder
+	w := p.ScrubWriter(&out)
+	// The value split across writes, a partial match that turns out not to
+	// be one, and a value at the very end.
+	for _, chunk := range []string{"a tok-AB", "CDEFGH b ", "tok-ABX c ", "tok-ABCD", "EFGH"} {
+		if _, err := w.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "tok-ABCDEFGH") {
+			t.Fatalf("value written: %q", out.String())
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "a [secret] b tok-ABX c [secret]"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

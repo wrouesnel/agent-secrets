@@ -258,3 +258,67 @@ func TestDefaultIDSkipsExecKey(t *testing.T) {
 		t.Errorf("key alone: %q", got)
 	}
 }
+
+func TestServiceOnlyPrefersMoreSpecificType(t *testing.T) {
+	c, _ := testCatalog(t, nil)
+	// The PAT and the git credential for github.com are both alice's: the
+	// PAT, which can stand in for the git credential, answers.
+	r, err := c.Resolve(Query{Service: "github.com"})
+	if err != nil || r.Entry.ID != "github" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	// Different accounts stay ambiguous.
+	c, _ = testCatalog(t, func(m *backend.Memory) {
+		m.Put("Git: https://github.com/", backend.Ref{"protocol": "https", "server": "github.com", "user": "bob"}, "x")
+	})
+	var amb *AmbiguousError
+	if _, err := c.Resolve(Query{Service: "github.com"}); !errors.As(err, &amb) {
+		t.Fatalf("different accounts: %v", err)
+	}
+}
+
+func TestStatusRules(t *testing.T) {
+	cfg, err := config.Parse(testConfig + `  status:
+    - id: "git/git.example.com/bot"
+      broken: true
+      note: "revoked; not replaced"
+    - match: {server: github.com, user: alice}
+      note: "read-only"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := backend.NewMemory("keyring")
+	m.Put("a", backend.Ref{"protocol": "https", "server": "git.example.com", "user": "alice"}, "pw1")
+	m.Put("b", backend.Ref{"protocol": "https", "server": "git.example.com", "user": "bot"}, "pw2")
+	m.Put("c", backend.Ref{"protocol": "https", "server": "github.com", "user": "alice"}, "pw3")
+	c, err := Build(context.Background(), cfg, map[string]backend.Backend{"keyring": m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := c.Find("git/git.example.com/bot")
+	if !bot.Broken || bot.Note != "revoked; not replaced" {
+		t.Errorf("bot: %+v", bot)
+	}
+	if e := c.Find("git/github.com/alice"); e.Broken || e.Note != "read-only" {
+		t.Errorf("attribute match: %+v", e)
+	}
+	// The working entry wins over the broken one; a broken entry alone is
+	// still used.
+	if r, err := c.Resolve(Query{Type: "git-host-credential", Service: "git.example.com"}); err != nil || r.Entry.ID != "git/git.example.com/alice" {
+		t.Errorf("%+v %v", r, err)
+	}
+	if r, err := c.Resolve(Query{ID: "git/git.example.com/bot"}); err != nil || !r.Entry.Broken {
+		t.Errorf("by id: %+v %v", r, err)
+	}
+
+	for _, bad := range []string{
+		"  status:\n    - note: x\n",
+		"  status:\n    - id: a\n",
+		"  status:\n    - id: \"[\"\n      note: x\n",
+	} {
+		if _, err := config.Parse(testConfig + bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}

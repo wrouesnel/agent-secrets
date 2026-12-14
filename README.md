@@ -32,8 +32,10 @@ them.
   shape; it doesn't replace them.
 - **Some cheap measures are included anyway, to prevent accidents:**
   - values never go on command lines;
-  - command output returned to an agent over MCP is scrubbed of secret
-    values, including common encodings of them;
+  - command output is scrubbed of secret values, including common encodings
+    of them: over MCP always, and from `agent-secrets exec` whenever it isn't
+    going to a terminal (so an agent's shell gets it scrubbed, and a person
+    at a terminal gets the command's own output, prompts and colour);
   - the git credential helper answers only for HTTPS remotes;
   - types created at runtime can't set variables that change how programs
     run, such as `PATH` or `LD_PRELOAD`;
@@ -149,16 +151,19 @@ A secret is named by a reference:
 ### CLI
 
 ```sh
-# Discover
-agent-secrets list
-agent-secrets find github-pat@github.com      # resolve it and show how to use it
-
-# Use, for one command, without printing the value
+# Use, for one command, without printing the value. No lookup is needed
+# first: a miss, an ambiguity or an ask-only secret fails with the next step.
 agent-secrets exec github-pat@github.com -- gh pr list
+agent-secrets exec @github.com -- gh pr list   # whatever is stored for github.com
 agent-secrets exec '#s3/backups' -- rclone ls :s3:backups/
 agent-secrets exec --recipe file tls-client-cert@api.example.com -- \
     sh -c 'curl --cert "$TLS_CERT_FILE" --key "$TLS_KEY_FILE" https://api.example.com/'
 git -c credential.helper= -c credential.helper='!agent-secrets git-credential' push
+
+# Discover
+agent-secrets list                              # id, type, service, description
+agent-secrets find github-pat@github.com        # which entry, and the variables it sets
+agent-secrets find -v github-pat@github.com     # in full, with backend attributes
 
 # Request a missing secret, or propose storing a new one
 agent-secrets request --type api-token --service api.example.com --reason "deploy hook"
@@ -178,13 +183,18 @@ agent-secrets types define my-type.yaml --reason "..."
 
 ### MCP tools
 
+Agents with a shell rarely need a tool: the server's instructions tell them
+to run `agent-secrets exec TYPE@SERVICE -- <command>` directly. The tools
+cover clients without a shell, and the cases where something is missing.
+
 | Tool | Purpose |
 |---|---|
-| `list_secrets`, `find_secret`, `list_types`, `capabilities` | Discover. These never return values. |
+| `find_secret` | Resolve a type and service, or an id, to an entry and the variables it sets; with no arguments, list what is stored. Compact by default, `verbose` for everything. Never returns values. |
 | `run_with_secret` | Run one command (an argv list, no shell) with a secret. Output is scrubbed. |
 | `get_secret_value` | Return the raw value, only for backends or entries with `value_allowed: true`. |
-| `request_secret`, `request_status` | Ask for a missing secret, then check whether it has arrived. |
-| `store_secret`, `define_type` | Propose a new secret or type for review. |
+| `request_secret` | Ask for a missing secret; with an `id`, check whether it has arrived. |
+| `store_secret` | Propose storing a new secret, for review. |
+| `secret_types` | List types; with `define`, propose a new one. `verbose` adds the environment's backends, channels and store policy. |
 | `triage_list`, `triage_verify`, `triage_approve`, `triage_reject` | Review proposals (with `--role triage` only). `triage_verify` runs a check command with the pending value and returns only its exit code. |
 
 ## Types and fallback
@@ -204,11 +214,16 @@ and the more generic types it can stand in for.
 - **Every answer says how it was found:** the type it was issued as, the
   entry, and the fallback path taken.
 - **Ambiguity is an error, never a guess.** Two equally good matches give an
-  error that lists both.
+  error that lists both. Two exceptions, both about entries that aren't
+  equally good:
+  - for a service alone (`@github.com`), an entry of a more specific type
+    wins over one for the same account that it can stand in for, such as a
+    GitHub PAT over the git credential for github.com;
+  - an entry marked broken loses to a working one.
 - **Types come from three places:**
   - the built-in set (`agent-secrets types list`);
   - the environment's configuration;
-  - agents at runtime (`define_type`). These are reviewed like store requests
+  - agents at runtime (`secret_types` with `define`). These are reviewed like store requests
     and kept in the backend alongside the secrets.
 
   Custom type names need a domain-style prefix, such as
@@ -233,6 +248,21 @@ and the more generic types it can stand in for.
   4. Approval refuses to overwrite an existing secret unless told to, and
      reads the value back before it removes the quarantined copy.
   5. Unreviewed requests expire after a configurable TTL (7 days by default).
+
+### Marking secrets broken
+
+A `status` rule marks entries, chosen by id pattern or by their items'
+attributes, as broken or adds a note. They are still listed and usable, with
+the note shown in `list` and `find` and printed as a warning on `exec`, so an
+agent doesn't spend a debugging cycle on a token known to be revoked.
+
+```yaml
+catalog:
+  status:
+    - id: "home-assistant/*"
+      broken: true
+      note: "Token revoked; not replaced."
+```
 
 ## Backends
 
