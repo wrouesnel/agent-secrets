@@ -191,18 +191,26 @@ func TestScrubPartialValues(t *testing.T) {
 }
 
 func TestScrubMultiLineValue(t *testing.T) {
-	cfg := "[copr-cli]\nlogin = Xy7pQ2mN8vR4tL6k\nusername = alice\ntoken = Kd93LmQp27XzVb84NcTr\ncopr_url = https://copr.example.org\n"
+	// Lower-case-only random values, as COPR issues, must be caught too.
+	cfg := "[copr-cli]\nlogin = xqpvwmzrtkfjhsdl\nusername = alice\ntoken = kdqlmpxzvbncytrwhgfsaejoui\npin: \"short123\"\ncopr_url = https://copr.example.org\n"
 	p, err := Prepare(osFs, def("opaque"), secret.Fields{"config": secret.FromString(cfg)}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Cleanup()
-	out := string(p.Scrub([]byte("token = Kd93LmQp27XzVb84NcTr\nlogin Xy7pQ2mN8vR4tL6k\nsee https://copr.example.org\n")))
-	if strings.Contains(out, "Kd93LmQp27Xz") || strings.Contains(out, "Xy7pQ2mN8vR4") {
-		t.Errorf("line of the value leaked: %q", out)
+	out := string(p.Scrub([]byte("token = kdqlmpxzvbncytrwhgfsaejoui\nlogin = xqpvwmzrtkfjhsdl\npin=short123\n")))
+	for _, leak := range []string{"kdqlmpxzvbnc", "xqpvwmzrtkfj", "short123"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %q", leak, out)
+		}
 	}
-	if !strings.Contains(out, "https://copr.example.org") {
-		t.Errorf("ordinary URL scrubbed: %q", out)
+	// A part of a lower-case token on its own.
+	if out := string(p.Scrub([]byte("tok mpxzvbncytrwhg"))); strings.Contains(out, "mpxzvbncytrw") {
+		t.Errorf("fragment leaked: %q", out)
+	}
+	// Short words in the value are left alone.
+	if out := string(p.Scrub([]byte("user alice"))); out != "user alice" {
+		t.Errorf("%q", out)
 	}
 }
 

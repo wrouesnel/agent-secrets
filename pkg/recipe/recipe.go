@@ -298,35 +298,18 @@ func (p *Prepared) Scrub(out []byte) []byte {
 // Partial matching: output often shows part of a token, such as a debug
 // log's "Bearer ghp_abc...", ${T:0:20}, or one line of a multi-line value.
 // Any run of fragmentLen or more bytes of a value at least longValueLen
-// long is replaced. Only runs that look random count (no whitespace, and at
-// least two of upper case, lower case and digits), so ordinary words and
-// URLs inside a multi-line value don't blank out matching output.
+// long, without whitespace, is replaced. No test of how random a run looks
+// is applied: random tokens are often lower case only, or hex, and look no
+// different from words at this length. So text inside a multi-line value,
+// such as a URL in a config file, is blanked too when a command prints it;
+// over-scrubbing is the safer failure.
 const (
 	fragmentLen  = 12
 	longValueLen = 16
 )
 
-func randomLooking(b []byte) bool {
-	var upper, lower, digit bool
-	for _, c := range b {
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			return false
-		case c >= 'A' && c <= 'Z':
-			upper = true
-		case c >= 'a' && c <= 'z':
-			lower = true
-		case c >= '0' && c <= '9':
-			digit = true
-		}
-	}
-	n := 0
-	for _, has := range []bool{upper, lower, digit} {
-		if has {
-			n++
-		}
-	}
-	return n >= 2
+func noWhitespace(b []byte) bool {
+	return !bytes.ContainsAny(b, " \t\n\r")
 }
 
 func fragmentHash(b []byte) uint64 {
@@ -336,7 +319,7 @@ func fragmentHash(b []byte) uint64 {
 }
 
 // scrubFragments returns copies of the long secret values and the hashes
-// of their random-looking runs.
+// of their runs without whitespace.
 func scrubFragments(def *types.Def, vals secret.Fields) ([][]byte, map[uint64]struct{}) {
 	var long [][]byte
 	frags := map[uint64]struct{}{}
@@ -356,7 +339,7 @@ func scrubFragments(def *types.Def, vals secret.Fields) ([][]byte, map[uint64]st
 			}
 			long = append(long, append([]byte(nil), b...))
 			for i := 0; i+fragmentLen <= len(b); i++ {
-				if w := b[i : i+fragmentLen]; randomLooking(w) {
+				if w := b[i : i+fragmentLen]; noWhitespace(w) {
 					frags[fragmentHash(w)] = struct{}{}
 				}
 			}
@@ -401,6 +384,10 @@ func (p *Prepared) scrubPartial(out []byte) []byte {
 // ordinary output, and aren't plausible secrets.
 const minScrubLen = 4
 
+// minLineValueLen is the shortest setting in a multi-line value that is
+// scrubbed on its own; shorter ones are usually words like "true".
+const minLineValueLen = 8
+
 // scrubForms returns the forms of the values to look for in output, longest
 // first so that a value containing another is replaced whole: each value as
 // stored, without surrounding whitespace, decoded (for base64 fields),
@@ -430,6 +417,21 @@ func scrubForms(def *types.Def, vals secret.Fields) [][]byte {
 		}
 		seen[string(b)] = true
 		out = append(out, append([]byte(nil), b...))
+	}
+	// A multi-line value, such as a config file, is often printed a line or
+	// a setting at a time: scrub each "key = value" or "key: value" line's
+	// value as a value of its own.
+	for _, r := range append([][]byte(nil), raw...) {
+		if bytes.IndexByte(r, '\n') < 0 {
+			continue
+		}
+		for _, line := range bytes.Split(r, []byte("\n")) {
+			if i := bytes.IndexAny(line, "=:"); i > 0 {
+				if v := bytes.Trim(bytes.TrimSpace(line[i+1:]), `"'`); len(v) >= minLineValueLen {
+					raw = append(raw, v)
+				}
+			}
+		}
 	}
 	for _, r := range raw {
 		add(r)

@@ -33,9 +33,10 @@ them.
 - **Some cheap measures are included anyway, to prevent accidents:**
   - values never go on command lines;
   - command output is scrubbed of secret values, including common encodings
-    of them and any run of 12 or more random-looking characters of a long
-    value, which catches truncated tokens and single lines of multi-line
-    secrets: over MCP always, and from `agent-secrets exec` whenever it isn't
+    of them, any run of 12 or more characters of a long value (truncated
+    tokens), and each setting of a multi-line value such as a config file.
+    Text that a multi-line secret shares with ordinary output, such as a URL,
+    can be blanked too; that is the safer way to fail: over MCP always, and from `agent-secrets exec` whenever it isn't
     going to a terminal (so an agent's shell gets it scrubbed, and a person
     at a terminal gets the command's own output, prompts and colour);
   - the git credential helper answers only for HTTPS remotes;

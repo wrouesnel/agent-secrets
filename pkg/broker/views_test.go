@@ -11,11 +11,13 @@ import (
 )
 
 func TestIDPattern(t *testing.T) {
+	many := []string{"k/a", "k/b", "k/c", "k/d", "k/e", "k/f", "k/g"}
 	cases := map[string][]string{
 		"a/b":                       {"a/b"},
-		"android-keystore/*":        {"android-keystore/x/y", "android-keystore/z"},
 		"alpha, beta":               {"beta", "alpha"},
-		"a, b, c, d, e, and 1 more": {"a", "b", "c", "d", "e", "f"},
+		"v/x, v/y":                  {"v/y", "v/x"},
+		"k/*":                       many,
+		"a, b, c, d, e, and 2 more": {"a", "b", "c", "d", "e", "f", "g"},
 	}
 	for want, ids := range cases {
 		if got := idPattern(ids); got != want {

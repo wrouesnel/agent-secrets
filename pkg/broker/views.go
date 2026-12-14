@@ -68,14 +68,14 @@ func compact(e *catalog.Entry) CompactEntry {
 	return CompactEntry{ID: e.ID, Type: e.Type, Service: e.Service, Description: desc, Broken: e.Broken, Note: e.Note}
 }
 
-// idPattern summarises ids: the id itself, a shared prefix ending at a "/"
-// with "*", or the ids listed (five at most).
+// idPattern summarises ids: up to six are listed; beyond that, a shared
+// prefix ending at a "/" with "*", or the first five and a count.
 func idPattern(ids []string) string {
-	if len(ids) == 1 {
-		return ids[0]
-	}
 	sorted := append([]string(nil), ids...)
 	sort.Strings(sorted)
+	if len(sorted) <= 6 {
+		return strings.Join(sorted, ", ")
+	}
 	first, last := sorted[0], sorted[len(sorted)-1]
 	n := 0
 	for n < len(first) && n < len(last) && first[n] == last[n] {
@@ -84,10 +84,7 @@ func idPattern(ids []string) string {
 	if i := strings.LastIndex(first[:n], "/"); i > 0 {
 		return first[:i+1] + "*"
 	}
-	if len(sorted) > 5 {
-		return strings.Join(sorted[:5], ", ") + fmt.Sprintf(", and %d more", len(sorted)-5)
-	}
-	return strings.Join(sorted, ", ")
+	return strings.Join(sorted[:5], ", ") + fmt.Sprintf(", and %d more", len(sorted)-5)
 }
 
 // CompactFind is a resolution and the one way to use it that most callers
