@@ -32,13 +32,14 @@ them.
   shape; it doesn't replace them.
 - **Some cheap measures are included anyway, to prevent accidents:**
   - values never go on command lines;
-  - command output is scrubbed of secret values, including common encodings
-    of them, any run of 12 or more characters of a long value (truncated
-    tokens), and each setting of a multi-line value such as a config file.
-    Text that a multi-line secret shares with ordinary output, such as a URL,
-    can be blanked too; that is the safer way to fail: over MCP always, and from `agent-secrets exec` whenever it isn't
-    going to a terminal (so an agent's shell gets it scrubbed, and a person
-    at a terminal gets the command's own output, prompts and colour);
+  - command output is scrubbed: over MCP always, and from
+    `agent-secrets exec` whenever it isn't going to a terminal (so an agent's
+    shell gets it scrubbed, and a person at a terminal gets the command's own
+    output, prompts and colour). Scrubbing replaces secret values, common
+    encodings of them, any run of 12 or more characters of a long value
+    (truncated tokens), and each setting of a multi-line value such as a
+    config file. Text that a multi-line secret shares with ordinary output,
+    such as a URL, can be blanked too; that is the safer way to fail;
   - the git credential helper answers only for HTTPS remotes;
   - types created at runtime can't set variables that change how programs
     run, such as `PATH` or `LD_PRELOAD`;
@@ -149,6 +150,7 @@ A secret is named by a reference:
 | `TYPE@SERVICE` | The best match of that type for a service, e.g. `github-pat@github.com` |
 | `TYPE#ID` | A specific entry, used as that type |
 | `#ID` | A specific entry, as its own type |
+| `@SERVICE` | Whatever is stored for a service, of any type |
 | `TYPE` | The only entry of that type |
 
 ### CLI
@@ -255,7 +257,7 @@ and the more generic types it can stand in for.
      reads the value back before it removes the quarantined copy.
   5. Unreviewed requests expire after a configurable TTL (7 days by default).
 
-### Marking secrets broken
+### Marking secrets broken or ask-only
 
 A `status` rule marks entries, chosen by id pattern or by their items'
 attributes, as broken or adds a note. They are still listed and usable, with
@@ -272,8 +274,10 @@ catalog:
 
 A reviewer who finds a dead secret can mark it without editing the
 configuration, with `agent-secrets mark ID --broken --note "..."` (or the
-`triage_mark` tool), and remove the mark with `--clear`. `--ask-only "..."`
-makes one entry listed but not usable, with that note on what to do instead.
+`triage_mark` tool), and remove the mark with `--clear`. `ID` is the
+catalog id, with or without a leading `#`. Unlike a broken mark,
+`--ask-only "..."` makes the entry listed but not usable, with that note on
+what to do instead.
 Marks are kept in the state directory and override status rules for their
 entry.
 
@@ -303,8 +307,22 @@ catalog:
       ask_only: "The proxy adds this credential to HTTPS requests to {host}: call it without one."
 ```
 
-For a single entry, `ask_only` also works on an entry in `catalog.entries`,
-or as a mark (`agent-secrets mark ID --ask-only "..."`), with no rule needed.
+For a single entry, `ask_only` also works as a mark
+(`agent-secrets mark ID --ask-only "..."`) or on an entry declared in
+`catalog.entries`, with no rule needed:
+
+```yaml
+catalog:
+  entries:
+    - id: legacy/db
+      type: username-password
+      service: db.example.com
+      backend: keyring
+      fields:
+        password: {attributes: {service: legacy-db}}
+        username: {value: app}
+      ask_only: "Ask the DBA for access."
+```
 
 ## Backends
 

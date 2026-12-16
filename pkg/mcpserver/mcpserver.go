@@ -31,11 +31,11 @@ With a shell, just run your command through it; no lookup first:
   agent-secrets exec TYPE@SERVICE -- <command> [args...]   e.g. agent-secrets exec github-pat@github.com -- gh pr list
   agent-secrets exec '#ID' -- <command>                    a specific entry
   agent-secrets exec @SERVICE -- <command>                 whatever is stored for that service
-The secret arrives in the type's usual variables (GH_TOKEN, AWS_ACCESS_KEY_ID, ...). Ask for the most specific type that fits; it falls back to more generic types by itself. If it fails, the error says the next step (pick an id, ask whom, or request it).
+The secret arrives in the type's usual variables (GH_TOKEN, AWS_ACCESS_KEY_ID, ...). Ask for the most specific type that fits; it falls back to more generic types by itself. If it fails, the error says the next step (pick an id, ask whom, or request it). An entry can be ask-only: it exists but can't be used here, and its note says what to do instead (such as calling the API through a proxy that adds the credential); follow the note, don't request it. An entry marked broken still runs, with a warning; prefer what its note names (an entry id is used as '#ID').
 
 Without a shell, use run_with_secret. find_secret shows the variables a secret sets; with no type, service or id it lists what is stored, a page at a time: narrow it with query (words), type, service or backend rather than paging through everything. Don't print values, and don't put them on command lines or in files you keep.
 
-If nothing is stored, call request_secret instead of asking the user in chat, and follow what it returns. To keep a secret you created (such as a newly generated token), call store_secret: it is reviewed first. secret_types lists and defines types.`
+If nothing is stored, call request_secret instead of asking the user in chat, and follow what it returns. To keep a secret you created (such as a newly generated token), store it for review: with a shell, agent-secrets store --type TYPE --service SERVICE --reason "..." < file keeps the value out of your context; otherwise call store_secret. secret_types lists and defines types.`
 
 // Server wraps a broker.
 type Server struct {
@@ -83,9 +83,9 @@ func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(ctx
 // Tool inputs. Fields marked omitempty are optional.
 type findIn struct {
 	queryIn
-	Query   string `json:"query,omitempty"   jsonschema:"when listing, words that must all appear in an entry's id, type, service, description or backend"`
+	Query   string `json:"query,omitempty"   jsonschema:"when listing, words that must all appear (case-insensitive substrings) in an entry's id, type, service, description or backend"`
 	Backend string `json:"backend,omitempty" jsonschema:"when listing, only entries from this backend"`
-	Limit   int    `json:"limit,omitempty"   jsonschema:"when listing, the most entries to return (default 40); the result's total and summary say what else matched"`
+	Limit   int    `json:"limit,omitempty"   jsonschema:"when listing, the most entries to return (default 40, at most 200); the result's total and summary say what else matched"`
 	Offset  int    `json:"offset,omitempty"  jsonschema:"when listing, skip this many entries, for the next page"`
 	List    bool   `json:"list,omitempty"    jsonschema:"list matching entries instead of resolving one; the default when no type, service or id is given"`
 	Verbose bool   `json:"verbose,omitempty" jsonschema:"include backend attributes, labels and every way to use the secret"`
@@ -93,7 +93,10 @@ type findIn struct {
 
 // defaultListLimit keeps a listing's size bounded however many secrets
 // there are; the result says how to see more.
-const defaultListLimit = 40
+const (
+	defaultListLimit = 40
+	maxListLimit     = 200
+)
 
 func (in findIn) filter() broker.Filter {
 	return broker.Filter{Type: in.Type, Service: in.Service, Backend: in.Backend, Query: in.Query}
@@ -203,6 +206,7 @@ func (s *Server) MCP(version string) *mcp.Server {
 					if limit <= 0 {
 						limit = defaultListLimit
 					}
+					limit = min(limit, maxListLimit)
 					return b.ListCompact(in.filter(), limit, in.Offset), nil
 				}
 				if in.Verbose {

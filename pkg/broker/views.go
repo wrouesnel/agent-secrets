@@ -52,6 +52,36 @@ type ListSummary struct {
 	Types    map[string]int `json:"types"`
 }
 
+// maxSummaryKeys bounds each count map in a list summary.
+const maxSummaryKeys = 15
+
+// topCounts keeps the maxSummaryKeys largest counts and adds the rest up
+// under "(others)".
+func topCounts(m map[string]int) map[string]int {
+	if len(m) <= maxSummaryKeys {
+		return m
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if m[keys[i]] != m[keys[j]] {
+			return m[keys[i]] > m[keys[j]]
+		}
+		return keys[i] < keys[j]
+	})
+	out := map[string]int{}
+	for i, k := range keys {
+		if i < maxSummaryKeys {
+			out[k] = m[k]
+		} else {
+			out["(others)"] += m[k]
+		}
+	}
+	return out
+}
+
 // maxAskOnlyGroups bounds the ask-only groups in a limited list.
 const maxAskOnlyGroups = 10
 
@@ -98,6 +128,7 @@ func (b *Broker) ListCompact(f Filter, limit, offset int) *ListResult {
 			sum.Backends[e.Backend]++
 			sum.Types[e.Type]++
 		}
+		sum.Backends, sum.Types = topCounts(sum.Backends), topCounts(sum.Types)
 		res.Summary = sum
 	}
 	if end < len(all) {

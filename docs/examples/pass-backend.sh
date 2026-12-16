@@ -22,6 +22,7 @@ meta=$store/.agent-secrets-meta
 key=$AGENT_SECRETS_KEY
 case $AGENT_SECRETS_OP in
 get)
+	# The whole entry: values stored here may span lines.
 	pass show "$key"
 	;;
 store)
@@ -30,7 +31,12 @@ store)
 	mkdir -p "$(dirname "$meta/$key")"
 	# AGENT_SECRETS_REF is the attributes as a JSON object; record the key
 	# with them so get and delete find the same entry.
-	printf '{"attributes":{"key":"%s",%s}\n' "$key" "${AGENT_SECRETS_REF#\{}" >"$meta/$key.json"
+	k=$(printf %s "$key" | sed 's/[\\"]/\\&/g')
+	rest=${AGENT_SECRETS_REF#\{}
+	case $rest in
+	\}) printf '{"attributes":{"key":"%s"}}\n' "$k" ;;
+	*) printf '{"attributes":{"key":"%s",%s}\n' "$k" "$rest" ;;
+	esac >"$meta/$key.json"
 	;;
 delete)
 	pass rm --force "$key" >/dev/null
