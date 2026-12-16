@@ -85,14 +85,14 @@ type Commands struct {
 	Find          FindCmd          `cmd:"" help:"Find the secret for TYPE@SERVICE, TYPE#ID or #ID and show how to use it."`
 	Exec          ExecCmd          `cmd:"" help:"Run a command with a secret: agent-secrets exec REF -- command args..."`
 	Get           GetCmd           `cmd:"" help:"Print a secret's value, where the environment allows it."`
-	GitCredential GitCredentialCmd `cmd:"" help:"git credential helper: git -c credential.helper='!agent-secrets git-credential' ..."              name:"git-credential"`
+	GitCredential GitCredentialCmd `cmd:"" help:"git credential helper: git -c credential.helper='!agent-secrets git-credential' ..."                   name:"git-credential"`
 	Request       RequestCmd       `cmd:"" help:"Ask for a missing secret through the configured channels."`
 	Status        StatusCmd        `cmd:"" help:"Show the status of a request (r-...) or pending store or type (p-..., t-...)."`
 	Store         StoreCmd         `cmd:"" help:"Propose storing a secret read from stdin; it is reviewed first."`
-	Mark          MarkCmd          `cmd:"" help:"Mark a secret broken or add a note to it, such as for a revoked token; --clear removes the mark."`
+	Mark          MarkCmd          `cmd:"" help:"Mark a secret broken, add a note, or make it ask-only (listed, not usable); --clear removes the mark."`
 	Types         TypesCmd         `cmd:"" help:"List or define secret types."`
 	Triage        TriageCmd        `cmd:"" help:"Review pending stores and types."`
-	CheckConfig   CheckConfigCmd   `cmd:"" help:"Validate the configuration and show the catalog it produces."                                     name:"check-config"`
+	CheckConfig   CheckConfigCmd   `cmd:"" help:"Validate the configuration and show the catalog it produces."                                          name:"check-config"`
 }
 
 // McpCmd serves MCP.
@@ -110,11 +110,14 @@ func (c *McpCmd) Run(ctx context.Context, a *App) error {
 
 // ListCmd lists the catalog.
 type ListCmd struct {
-	Type    string `help:"Only this type, or types that can stand in for it."`
-	Service string `help:"Only this service or host."`
-	Query   string `arg:""                                                              help:"Free-text filter." optional:""`
-	JSON    bool   `help:"Print JSON."                                                  name:"json"`
-	Verbose bool   `help:"Print every entry in full, with backend attributes, as JSON." short:"v"`
+	Type    string   `help:"Only this type, or types that can stand in for it."`
+	Service string   `help:"Only this service or host."`
+	Backend string   `help:"Only entries from this backend."`
+	Limit   int      `help:"Show at most this many entries (default all)."`
+	Offset  int      `help:"Skip this many entries."`
+	Query   []string `arg:""                                                              help:"Words that must all appear in an entry's id, type, service, description or backend." optional:""`
+	JSON    bool     `help:"Print JSON."                                                  name:"json"`
+	Verbose bool     `help:"Print every entry in full, with backend attributes, as JSON." short:"v"`
 }
 
 func (c *ListCmd) Run(ctx context.Context, a *App) error {
@@ -123,9 +126,9 @@ func (c *ListCmd) Run(ctx context.Context, a *App) error {
 		return err
 	}
 	if c.Verbose {
-		return a.json(map[string]any{"entries": b.List(c.Type, c.Service, c.Query), "problems": b.Catalog.Problems})
+		return a.json(map[string]any{"entries": b.List(c.filter()), "problems": b.Catalog.Problems})
 	}
-	res := b.ListCompact(c.Type, c.Service, c.Query)
+	res := b.ListCompact(c.filter(), c.Limit, c.Offset)
 	if c.JSON {
 		return a.json(res)
 	}
@@ -146,18 +149,26 @@ func (c *ListCmd) Run(ctx context.Context, a *App) error {
 	for _, g := range res.AskOnly {
 		fmt.Fprintf(a.StdOut, "# ask only: %s (%d): %s\n", g.IDs, g.Count, g.Note)
 	}
+	if res.More != "" {
+		fmt.Fprintf(a.StdOut, "# %s\n", res.More)
+	}
 	for _, p := range res.Problems {
 		fmt.Fprintf(a.StdErr, "problem: %s\n", p)
 	}
 	return nil
 }
 
+func (c *ListCmd) filter() broker.Filter {
+	return broker.Filter{Type: c.Type, Service: c.Service, Backend: c.Backend, Query: strings.Join(c.Query, " ")}
+}
+
 // MarkCmd marks an entry.
 type MarkCmd struct {
-	ID     string `arg:""                                                     help:"The entry's id."`
-	Broken bool   `help:"The secret is known not to work."`
-	Note   string `help:"Shown with the entry in list and find, and on exec."`
-	Clear  bool   `help:"Remove the mark."`
+	ID      string `arg:""                                                                                  help:"The entry's id."`
+	Broken  bool   `help:"The secret is known not to work."`
+	Note    string `help:"Shown with the entry in list and find, and on exec."`
+	AskOnly string `help:"Make the entry listed but not usable here, with this note on what to do instead." name:"ask-only"`
+	Clear   bool   `help:"Remove the mark."`
 }
 
 func (c *MarkCmd) Run(ctx context.Context, a *App) error {
@@ -165,7 +176,7 @@ func (c *MarkCmd) Run(ctx context.Context, a *App) error {
 	if err != nil {
 		return err
 	}
-	e, err := b.Mark(ctx, strings.TrimPrefix(c.ID, "#"), c.Broken, c.Note, c.Clear)
+	e, err := b.Mark(ctx, strings.TrimPrefix(c.ID, "#"), triage.Mark{Broken: c.Broken, Note: c.Note, AskOnly: c.AskOnly}, c.Clear)
 	if err != nil {
 		return err
 	}

@@ -136,7 +136,7 @@ func Build(ctx context.Context, cfg *config.Config, backends map[string]backend.
 	for _, ec := range cfg.Catalog.Entries {
 		e := &Entry{
 			ID: ec.ID, Type: ec.Type, Service: ec.Service, Aliases: ec.Aliases,
-			Description: ec.Description, Backend: ec.Backend, Fields: map[string]FieldSource{}, Origin: "config",
+			Description: ec.Description, Backend: ec.Backend, Fields: map[string]FieldSource{}, Origin: "config", AskOnly: ec.AskOnly,
 		}
 		if e.Backend == "" {
 			e.Backend = cfg.Store.Backend

@@ -157,7 +157,7 @@ catalog:
 		t.Fatal(err)
 	}
 	defer b.Close()
-	l := b.ListCompact("", "", "")
+	l := b.ListCompact(Filter{}, 0, 0)
 	if len(l.Entries) != 0 || len(l.AskOnly) != 2 {
 		t.Fatalf("%+v", l)
 	}

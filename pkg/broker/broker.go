@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -55,6 +56,20 @@ func OpenBackends(cfg *config.Config) (map[string]backend.Backend, error) {
 			out[name] = backend.NewLibsecret(name, bc.Collection)
 		case "memory":
 			out[name] = backend.NewMemory(name)
+		case "files":
+			dir := bc.Path
+			if rest, ok := strings.CutPrefix(dir, "~/"); ok {
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return nil, fmt.Errorf("backend %s: %w", name, err)
+				}
+				dir = filepath.Join(home, rest)
+			}
+			f, err := backend.NewFiles(name, afero.NewOsFs(), dir, bc.Exec.Key, bc.Exec.KeyPattern)
+			if err != nil {
+				return nil, err
+			}
+			out[name] = f
 		case "exec":
 			e, err := backend.NewExec(name, bc.Exec)
 			if err != nil {
@@ -120,17 +135,19 @@ func (b *Broker) Refresh(ctx context.Context) error {
 	return nil
 }
 
-// Mark marks an entry broken or adds a note (see triage.Mark), or with clear
-// removes its mark.
-func (b *Broker) Mark(ctx context.Context, id string, broken bool, note string, clear bool) (*CompactEntry, error) {
+// Mark marks an entry broken, adds a note or makes it ask-only (see
+// triage.Mark), or with clear removes its mark.
+func (b *Broker) Mark(ctx context.Context, id string, mk triage.Mark, clear bool) (*CompactEntry, error) {
 	e := b.Catalog.Find(id)
 	if e == nil {
 		return nil, fmt.Errorf("%w: no entry %q", catalog.ErrNotFound, id)
 	}
-	if !clear && !broken && note == "" {
-		return nil, fmt.Errorf("mark it broken, give a note, or clear its mark")
+	if !clear && !mk.Broken && mk.Note == "" && mk.AskOnly == "" {
+		return nil, fmt.Errorf("mark it broken, give a note or an ask-only note, or clear its mark")
 	}
-	err := b.Triage.SetMark(id, triage.Mark{Broken: broken, Note: note, By: b.Session}, clear)
+	mk.By = b.Session
+	note := strings.TrimSpace(mk.Note + " " + mk.AskOnly)
+	err := b.Triage.SetMark(id, mk, clear)
 	action := "mark"
 	if clear {
 		action = "mark.clear"
@@ -174,22 +191,39 @@ type EntryView struct {
 }
 
 // List returns catalog entries, filtered.
-func (b *Broker) List(typ, service, query string) []EntryView {
+func (b *Broker) List(f Filter) []EntryView {
 	var out []EntryView
-	q := strings.ToLower(query)
+	terms := strings.Fields(strings.ToLower(f.Query))
 	for _, e := range b.Catalog.Entries {
-		if typ != "" && e.Type != typ && !b.Catalog.Types.Generalizes(e.Type, typ) {
+		if f.Type != "" && e.Type != f.Type && !b.Catalog.Types.Generalizes(e.Type, f.Type) {
 			continue
 		}
-		if service != "" && !strings.EqualFold(e.Service, service) && !contains(e.Aliases, service) {
+		if f.Service != "" && !strings.EqualFold(e.Service, f.Service) && !contains(e.Aliases, f.Service) {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(e.ID+" "+e.Type+" "+e.Service+" "+e.Description+" "+e.Label), q) {
+		if f.Backend != "" && e.Backend != f.Backend {
+			continue
+		}
+		text := strings.ToLower(e.ID + " " + e.Type + " " + e.Service + " " + strings.Join(e.Aliases, " ") + " " + e.Description + " " + e.Label + " " + e.Backend)
+		matched := true
+		for _, t := range terms {
+			if !strings.Contains(text, t) {
+				matched = false
+				break
+			}
+		}
+		if !matched {
 			continue
 		}
 		out = append(out, EntryView{Entry: e, Recipes: b.recipesFor(e, e.Type)})
 	}
 	return out
+}
+
+// Filter selects catalog entries. Query is words that must all appear in
+// an entry's id, type, service, aliases, description, label or backend.
+type Filter struct {
+	Type, Service, Backend, Query string
 }
 
 func contains(list []string, s string) bool {

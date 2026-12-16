@@ -71,7 +71,7 @@ gives the full forms below.
 
 | Tool | Input | Returns |
 |---|---|---|
-| `find_secret` | any of `type`, `service` (host or service name), `id`, `account`; `list` with optional `query`; `verbose` | With a type, service or id: the resolution (below). Compact: `id`, issued `type`, `service`, `description`, the `exec` command, its `vars`, a `note` when it fell back, a `warning` for a broken entry, a `git` helper line when git credentials were asked for, and a `get` line where values may be returned. Verbose: the entry with field sources, `requested_type`, `issued_type`, `fallback_path`, `backend`, the issued fields and usage for each recipe. With none of them, or `list`: the catalog. Compact: `id`, `type`, `service`, `description` (or label), `broken` and `note`, with ask-only entries grouped as `ids` (a pattern such as `android-keystore/*`), `count` and `note`, plus any `problems`. Verbose: every entry with its field sources, origin and recipes. Never values; hidden entries are omitted. |
+| `find_secret` | any of `type`, `service` (host or service name), `id`, `account`; `list` with optional `query` (words that must all match), `backend`, `limit` (default 40), `offset`; `verbose` | With a type, service or id: the resolution (below). Compact: `id`, issued `type`, `service`, `description`, the `exec` command, its `vars`, a `note` when it fell back, a `warning` for a broken entry, a `git` helper line when git credentials were asked for, and a `get` line where values may be returned. Verbose: the entry with field sources, `requested_type`, `issued_type`, `fallback_path`, `backend`, the issued fields and usage for each recipe. With none of them, or `list`: the catalog. Compact: `id`, `type`, `service`, `description` (or label), `broken` and `note`, with ask-only entries grouped as `ids` (a pattern such as `android-keystore/*`), `count` and `note`, plus `total` and any `problems` (at most 10). When the list is cut short, `more` says how to see the rest and `summary` counts every match by backend and type, so the response stays bounded however large the store is. Verbose: every entry with its field sources, origin and recipes. Never values; hidden entries are omitted. |
 | `run_with_secret` | the same query as `find_secret`, plus `argv` (array), optional `recipe` (`env`, `file` or `stdin`), `env`, `stdin_field`, `cwd`, `timeout_seconds` (default 300) | Runs one command with the secret delivered by the recipe and returns `exit_code`, `stdout` and `stderr` (the last 64 KiB of each), the entry, the issued type and the variables set, and a `warning` for a broken entry. Values of 4 bytes or more, and their encoded forms, are replaced by `[secret]` in the output. A run stopped by the timeout reports `timed_out`. No shell. |
 | `get_secret_value` | the same query as `find_secret`, plus optional `field` | The raw value, **only** if the entry or backend allows `value` delivery. Otherwise an error naming the recipes that are allowed. `field` is needed when the type has more than one secret field. |
 | `request_secret` | `type`, `service`, `reason`, optional `use`, `account`, `scopes`, `proposed_id`; or only `id` (`r-...`, `p-...` or `t-...`) | A request record: an `r-...` id, its status and each channel's result, including what to tell the user or the message to pass on. It refuses if a secret of that type for that service exists already. With an `id`: the status of that request, store or type; a request shows `fulfilled`, with how to use the secret, once a matching secret exists. |
@@ -88,7 +88,7 @@ Triage tools are registered only when the server is started with
 `mcp --role triage` (for the designated reviewer): `triage_list(status)`,
 `triage_approve(id, [final_id, attributes, overwrite])`,
 `triage_verify(id, env, argv, [timeout_seconds])` and
-`triage_reject(id, reason)` and `triage_mark(id, [broken, note, clear])`.
+`triage_reject(id, reason)` and `triage_mark(id, [broken, note, ask_only, clear])`.
 Marks are kept in the state directory's `marks.json` and override the
 configuration's `status` rules for their entry; a mark whose entry is gone
 is reported as a catalog problem.
@@ -395,12 +395,25 @@ Backends:
     a store whose attributes the key wouldn't give back is refused, since
     the item couldn't be found again; config validation requires `key` and
     `key_pattern` for a storing `keys` backend. Since triage stores items
-    with many attributes, a store backend in practice uses `json` listing.
+    with many attributes, a store backend in practice uses `json` listing:
+    without a `key` template, such a backend gets keys made from the
+    attributes as the files backend does, and its wrapper records
+    `AGENT_SECRETS_REF` with the key and prints it back when listing
+    (`docs/examples/pass-backend.sh`).
   - `not_found_exit` and `exists_exit` map exit codes to "no such item" and
     "already exists". Without `exists_exit`, a store that mustn't replace
     checks for the item first.
-- **`env`/`file`** (planned): values already in the server's environment or
-  in files (CI runners, systemd credentials).
+- **`files`** (built): one value per file under a directory (`~/.secrets`,
+  `/run/secrets`, systemd credentials). The key is the path relative to the
+  directory; `key_pattern`'s named groups add attributes. Dot-files and
+  dot-directories are skipped, except items in the index. Store writes
+  atomically with mode 0600, names files by the `key` template or else by
+  `<id or service>[/<field>]` (with `.agent-secrets/types/` and
+  `.agent-secrets/pending/` for agent-secrets' own items), never overwrites a
+  different item's file, and records attributes the name doesn't hold in
+  `.agent-secrets-index.json`, under a lock file.
+- **`env`** (planned): values already in the server's environment (CI
+  runners).
 
 ### Channels (for `request_secret` and triage notifications)
 

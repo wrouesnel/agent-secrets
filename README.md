@@ -165,6 +165,7 @@ git -c credential.helper= -c credential.helper='!agent-secrets git-credential' p
 
 # Discover
 agent-secrets list                              # id, type, service, description
+agent-secrets list --backend pass vpn office    # filters: every word must match
 agent-secrets find github-pat@github.com        # which entry, and the variables it sets
 agent-secrets find -v github-pat@github.com     # in full, with backend attributes
 
@@ -179,6 +180,7 @@ agent-secrets triage verify ID --env API_TOKEN -- ./check-token.sh
 agent-secrets triage approve ID
 agent-secrets triage reject ID --reason "wrong account"
 agent-secrets mark ID --broken --note "revoked"   # or --clear
+agent-secrets mark ID --ask-only "use it through the proxy"
 
 # Types
 agent-secrets types list
@@ -193,7 +195,7 @@ cover clients without a shell, and the cases where something is missing.
 
 | Tool | Purpose |
 |---|---|
-| `find_secret` | Resolve a type and service, or an id, to an entry and the variables it sets; with no arguments, list what is stored. Compact by default, `verbose` for everything. Never returns values. |
+| `find_secret` | Resolve a type and service, or an id, to an entry and the variables it sets; with no arguments, list what is stored, filtered by `query` (words), `type`, `service` or `backend`. Lists are paged (40 entries by default, `limit` and `offset`), with a `total` and counts by backend and type, so their size doesn't grow with the store. Compact by default, `verbose` for everything. Never returns values. |
 | `run_with_secret` | Run one command (an argv list, no shell) with a secret. Output is scrubbed. |
 | `get_secret_value` | Return the raw value, only for backends or entries with `value_allowed: true`. |
 | `request_secret` | Ask for a missing secret; with an `id`, check whether it has arrived. |
@@ -270,8 +272,10 @@ catalog:
 
 A reviewer who finds a dead secret can mark it without editing the
 configuration, with `agent-secrets mark ID --broken --note "..."` (or the
-`triage_mark` tool), and remove the mark with `--clear`. Marks are kept in
-the state directory and override status rules for their entry.
+`triage_mark` tool), and remove the mark with `--clear`. `--ask-only "..."`
+makes one entry listed but not usable, with that note on what to do instead.
+Marks are kept in the state directory and override status rules for their
+entry.
 
 ### Credentials that something else adds
 
@@ -299,16 +303,53 @@ catalog:
       ask_only: "The proxy adds this credential to HTTPS requests to {host}: call it without one."
 ```
 
+For a single entry, `ask_only` also works on an entry in `catalog.entries`,
+or as a mark (`agent-secrets mark ID --ask-only "..."`), with no rule needed.
+
 ## Backends
 
 | Backend | Status | Notes |
 |---|---|---|
 | `libsecret` | Working | The freedesktop Secret Service over D-Bus: GNOME Keyring, KeePassXC and others. Enumerates labels and attributes only. Stores runtime type definitions as items. |
+| `files` | Working | One secret per file under a directory, such as `~/.secrets` or a mounted `/run/secrets`. Reads, lists, stores and deletes. |
 | `memory` | Working | In-process, for tests. |
-| `exec` | Working | Runs configured commands to get, list, store and delete, so any password manager or secrets CLI (`pass`, `gopass`, `op`, `bw`, `vault`, cloud secret managers) can be used without new code. |
+| `exec` | Working | Runs configured commands to get, list, **store** and delete, so any password manager or secrets CLI (`pass`, `gopass`, `op`, `bw`, `vault`, cloud secret managers) can be read from and stored to without new code. |
 | Native Vault, 1Password, Bitwarden, cloud secret managers | Planned | |
 
 The backend interface is in [pkg/backend/backend.go](pkg/backend/backend.go).
+
+Any backend that can store can be `store.backend`, the one approved store
+requests go to: `libsecret`, `files`, or an `exec` backend with a `store`
+command.
+
+### The files backend
+
+```yaml
+backends:
+  files:
+    kind: files
+    path: ~/.secrets
+    # Optional: named groups become attributes of each file's path.
+    key_pattern: '^(?P<service>[^/]+)/(?P<user>[^/]+)$'
+catalog:
+  discover:
+    - backend: files
+      match: {service: "*", user: "*"}
+      type: username-password
+      service: "{service}"
+      fields: {password: secret, username: "attr:user"}
+```
+
+- **Reading.** Each regular file is an item; its `key` attribute is its path
+  under the directory. Files and directories whose names start with `.` are
+  skipped. One trailing newline is not part of the value. Files over 1 MiB
+  are refused.
+- **Storing.** A stored value is written atomically, mode 0600, in a file
+  named by `key` (a template like the exec backend's) or, without one,
+  `<id or service>[/<field>]`. Type definitions and quarantined values go
+  under `.agent-secrets/`. An existing file is never overwritten by a
+  different item. Attributes that a file's name doesn't hold are recorded in
+  `.agent-secrets-index.json` in the directory, which never holds values.
 
 ### The exec backend
 
@@ -348,11 +389,41 @@ catalog:
   and applies `key_pattern`. `list_format: json` reads one
   `{"label": ..., "attributes": {...}}` object per line, for stores that
   keep their own metadata.
-- **Storing.** `key` builds a key from attributes. A store whose attributes
-  the key wouldn't give back is refused, so for a backend that receives
-  approved store requests, use a wrapper script with `list_format: json`.
+- **Storing.** See below.
 - **Exit codes.** `not_found_exit` and `exists_exit` map a command's exit
   codes to "no such item" and "already exists".
+
+#### Storing through exec
+
+An exec backend with a `store` command stores secrets: approved store
+requests, and type definitions, can go to any password manager. The value
+arrives on the command's stdin, never in its arguments. The store has to
+give back, when listing, the attributes an item was stored with, or
+agent-secrets couldn't find it again. There are two ways:
+
+- **`list_format: json`**, with a wrapper script that keeps each item's
+  attributes (`AGENT_SECRETS_REF`) and prints them back when listing. Without
+  a `key` template, keys are made from the attributes, as for the files
+  backend. [docs/examples/pass-backend.sh](docs/examples/pass-backend.sh) is
+  a complete one for `pass`, tested in the repository:
+
+  ```yaml
+  backends:
+    pass:
+      kind: exec
+      commands:
+        get: [/path/to/pass-backend.sh]
+        list: [/path/to/pass-backend.sh]
+        store: [/path/to/pass-backend.sh]
+        delete: [/path/to/pass-backend.sh]
+      list_format: json
+  store:
+    backend: pass
+  ```
+
+- **`key` and `key_pattern`**, when every attribute fits in the key, such as
+  `key: "agent-secrets/{agent-secrets-service}/{agent-secrets-type}"`. A
+  store whose attributes the key wouldn't give back is refused.
 
 See [docs/design.md](docs/design.md) for the details.
 

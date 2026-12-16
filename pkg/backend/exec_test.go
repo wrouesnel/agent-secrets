@@ -12,6 +12,7 @@ import (
 
 	"github.com/wrouesnel/agent-secrets/pkg/config"
 	"github.com/wrouesnel/agent-secrets/pkg/secret"
+	"github.com/wrouesnel/agent-secrets/pkg/types"
 )
 
 // fileStore configures an exec backend over a directory of files, one per
@@ -223,5 +224,69 @@ func TestExecFailures(t *testing.T) {
 	}
 	if _, err := NewExec("n", config.ExecBackendConfig{}); err == nil {
 		t.Error("backend without get accepted")
+	}
+}
+
+// The documented pass wrapper stores, lists, reads and deletes, run against
+// a fake pass that keeps values in plain files.
+func TestPassWrapperExample(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fake := `#!/bin/sh
+set -eu
+s=$PASSWORD_STORE_DIR
+case $1 in
+show) cat "$s/$2.gpg" ;;
+insert) mkdir -p "$(dirname "$s/$4.gpg")"; cat >"$s/$4.gpg" ;;
+rm) rm -f "$s/$3.gpg" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "pass"), []byte(fake), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PASSWORD_STORE_DIR", filepath.Join(dir, "store"))
+	script, err := filepath.Abs("../../docs/examples/pass-backend.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := []string{script}
+	e, err := NewExec("pass", config.ExecBackendConfig{
+		Commands:   config.ExecCommands{Get: cmd, List: cmd, Store: cmd, Delete: cmd},
+		ListFormat: "json",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ref := Ref{AttrType: "api-token", AttrService: "api.example.com", AttrID: "example/api"}
+	if err := e.Store(ctx, ref, "", secret.FromString("tok\nsecond line"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store(ctx, ref, "", secret.FromString("x"), false); !errors.Is(err, ErrExists) {
+		t.Errorf("duplicate store: %v", err)
+	}
+	items, err := e.Enumerate(ctx)
+	if err != nil || len(items) != 1 || items[0].Attrs[AttrService] != "api.example.com" || items[0].Attrs[AttrKey] != "example/api" {
+		t.Fatalf("%+v %v", items, err)
+	}
+	v, err := e.Get(ctx, items[0].Attrs)
+	if err != nil || v.Reveal() != "tok\nsecond line" {
+		t.Errorf("%q %v", v.Reveal(), err)
+	}
+	if err := DefineType(ctx, e, types.Def{Name: "my-type", Fields: map[string]types.Field{"token": {Secret: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if defs, problems, err := StoredTypes(ctx, e); err != nil || len(problems) != 0 || len(defs) != 1 {
+		t.Errorf("%+v %v %v", defs, problems, err)
+	}
+	if err := e.Delete(ctx, items[0].Attrs); err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := e.Enumerate(ctx); len(items) != 1 {
+		t.Errorf("after delete: %+v", items)
 	}
 }

@@ -10,14 +10,17 @@ import (
 	"github.com/wrouesnel/agent-secrets/pkg/catalog"
 )
 
-// Mark records, outside the configuration, that an entry is broken or has a
-// note: a reviewer who finds a revoked token can say so without editing
+// Mark records, outside the configuration, that an entry is broken, has a
+// note or is ask-only: a reviewer who finds a revoked token can say so without editing
 // config. A mark overrides the configuration's status rules for its entry.
 type Mark struct {
-	Broken bool      `json:"broken,omitempty"`
-	Note   string    `json:"note,omitempty"`
-	By     string    `json:"by,omitempty"`
-	At     time.Time `json:"at"`
+	Broken bool   `json:"broken,omitempty"`
+	Note   string `json:"note,omitempty"`
+	// AskOnly makes the entry listed but not usable, with this note on
+	// what to do instead, such as using a proxy that adds it.
+	AskOnly string    `json:"ask_only,omitempty"`
+	By      string    `json:"by,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 // Marks returns the marks by entry id.
@@ -63,6 +66,9 @@ func ApplyMarks(c *catalog.Catalog, marks map[string]Mark) []string {
 			continue
 		}
 		e.Broken, e.Note = mk.Broken, mk.Note
+		if mk.AskOnly != "" {
+			e.AskOnly = mk.AskOnly
+		}
 	}
 	sort.Strings(stale)
 	return stale

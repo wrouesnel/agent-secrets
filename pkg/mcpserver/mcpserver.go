@@ -33,7 +33,7 @@ With a shell, just run your command through it; no lookup first:
   agent-secrets exec @SERVICE -- <command>                 whatever is stored for that service
 The secret arrives in the type's usual variables (GH_TOKEN, AWS_ACCESS_KEY_ID, ...). Ask for the most specific type that fits; it falls back to more generic types by itself. If it fails, the error says the next step (pick an id, ask whom, or request it).
 
-Without a shell, use run_with_secret. find_secret shows the variables a secret sets; with no arguments it lists what is stored. Don't print values, and don't put them on command lines or in files you keep.
+Without a shell, use run_with_secret. find_secret shows the variables a secret sets; with no type, service or id it lists what is stored, a page at a time: narrow it with query (words), type, service or backend rather than paging through everything. Don't print values, and don't put them on command lines or in files you keep.
 
 If nothing is stored, call request_secret instead of asking the user in chat, and follow what it returns. To keep a secret you created (such as a newly generated token), call store_secret: it is reviewed first. secret_types lists and defines types.`
 
@@ -83,9 +83,20 @@ func (s *Server) with(ctx context.Context, req *mcp.CallToolRequest, fn func(ctx
 // Tool inputs. Fields marked omitempty are optional.
 type findIn struct {
 	queryIn
-	Query   string `json:"query,omitempty"   jsonschema:"when listing, a free-text filter over id, type, service and description"`
+	Query   string `json:"query,omitempty"   jsonschema:"when listing, words that must all appear in an entry's id, type, service, description or backend"`
+	Backend string `json:"backend,omitempty" jsonschema:"when listing, only entries from this backend"`
+	Limit   int    `json:"limit,omitempty"   jsonschema:"when listing, the most entries to return (default 40); the result's total and summary say what else matched"`
+	Offset  int    `json:"offset,omitempty"  jsonschema:"when listing, skip this many entries, for the next page"`
 	List    bool   `json:"list,omitempty"    jsonschema:"list matching entries instead of resolving one; the default when no type, service or id is given"`
 	Verbose bool   `json:"verbose,omitempty" jsonschema:"include backend attributes, labels and every way to use the secret"`
+}
+
+// defaultListLimit keeps a listing's size bounded however many secrets
+// there are; the result says how to see more.
+const defaultListLimit = 40
+
+func (in findIn) filter() broker.Filter {
+	return broker.Filter{Type: in.Type, Service: in.Service, Backend: in.Backend, Query: in.Query}
 }
 
 type queryIn struct {
@@ -163,10 +174,11 @@ type verifyIn struct {
 }
 
 type markIn struct {
-	ID     string `json:"id"               jsonschema:"the entry's id"`
-	Broken bool   `json:"broken,omitempty" jsonschema:"the secret is known not to work, such as a revoked token"`
-	Note   string `json:"note,omitempty"   jsonschema:"shown with the entry in list and find, and on exec"`
-	Clear  bool   `json:"clear,omitempty"  jsonschema:"remove the entry's mark"`
+	ID      string `json:"id"                 jsonschema:"the entry's id"`
+	Broken  bool   `json:"broken,omitempty"   jsonschema:"the secret is known not to work, such as a revoked token"`
+	Note    string `json:"note,omitempty"     jsonschema:"shown with the entry in list and find, and on exec"`
+	AskOnly string `json:"ask_only,omitempty" jsonschema:"make the entry listed but not usable here, with this note on what to do instead (such as: use the proxy that adds it)"`
+	Clear   bool   `json:"clear,omitempty"    jsonschema:"remove the entry's mark"`
 }
 
 type rejectIn struct {
@@ -180,14 +192,18 @@ func tool(name, desc string) *mcp.Tool { return &mcp.Tool{Name: name, Descriptio
 func (s *Server) MCP(version string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "agent-secrets", Version: version}, &mcp.ServerOptions{Instructions: Instructions})
 
-	mcp.AddTool(srv, tool("find_secret", "Find the secret for a type and service (falling back to more generic types), or an entry by id, and show how to run a command with it. With no type, service or id, list what is stored. Never returns values. With a shell you don't need this: agent-secrets exec TYPE@SERVICE -- <command> resolves by itself."),
+	mcp.AddTool(srv, tool("find_secret", "Find the secret for a type and service (falling back to more generic types), or an entry by id, and show how to run a command with it. With no type, service or id, list what is stored: filter with query, type, service or backend; a long list comes a page at a time, with a total and counts by backend and type. Never returns values. With a shell you don't need this: agent-secrets exec TYPE@SERVICE -- <command> resolves by itself."),
 		func(ctx context.Context, req *mcp.CallToolRequest, in findIn) (*mcp.CallToolResult, any, error) {
 			return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
 				if in.List || (in.Type == "" && in.Service == "" && in.ID == "") {
 					if in.Verbose {
-						return map[string]any{"entries": b.List(in.Type, in.Service, in.Query), "problems": b.Catalog.Problems}, nil
+						return map[string]any{"entries": b.List(in.filter()), "problems": b.Catalog.Problems}, nil
 					}
-					return b.ListCompact(in.Type, in.Service, in.Query), nil
+					limit := in.Limit
+					if limit <= 0 {
+						limit = defaultListLimit
+					}
+					return b.ListCompact(in.filter(), limit, in.Offset), nil
 				}
 				if in.Verbose {
 					return b.Find(in.query())
@@ -293,10 +309,10 @@ func (s *Server) MCP(version string) *mcp.Server {
 					return map[string]any{"id": in.ID, "exit_code": code}, err
 				})
 			})
-		mcp.AddTool(srv, tool("triage_mark", "Mark a catalog entry broken or add a note to it, such as for a revoked token; clear removes the mark. It stays usable, with the note shown to agents and a working entry preferred over it."),
+		mcp.AddTool(srv, tool("triage_mark", "Mark a catalog entry broken or add a note to it, such as for a revoked token (it stays usable, with a working entry preferred over it); or with ask_only make it listed but not usable, saying what to do instead. clear removes the mark."),
 			func(ctx context.Context, req *mcp.CallToolRequest, in markIn) (*mcp.CallToolResult, any, error) {
 				return s.with(ctx, req, func(ctx context.Context, b *broker.Broker) (any, error) {
-					return b.Mark(ctx, in.ID, in.Broken, in.Note, in.Clear)
+					return b.Mark(ctx, in.ID, triage.Mark{Broken: in.Broken, Note: in.Note, AskOnly: in.AskOnly}, in.Clear)
 				})
 			})
 		mcp.AddTool(srv, tool("triage_reject", "Reject a pending store or type; its quarantined value is deleted."),

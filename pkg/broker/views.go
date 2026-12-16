@@ -21,6 +21,7 @@ type CompactEntry struct {
 	Description string `json:"description,omitempty"`
 	Broken      bool   `json:"broken,omitempty"`
 	Note        string `json:"note,omitempty"`
+	AskOnly     string `json:"ask_only,omitempty"`
 }
 
 // AskOnlyGroup is a set of entries that exist but can't be used here,
@@ -33,31 +34,85 @@ type AskOnlyGroup struct {
 
 // ListResult is the compact listing.
 type ListResult struct {
-	Entries  []CompactEntry `json:"entries"`
-	AskOnly  []AskOnlyGroup `json:"ask_only,omitempty"`
-	Problems []string       `json:"problems,omitempty"`
+	Entries []CompactEntry `json:"entries"`
+	AskOnly []AskOnlyGroup `json:"ask_only,omitempty"`
+	// Total is how many usable entries matched; when it is more than were
+	// returned, More says how to see the rest and Summary counts them by
+	// backend and type, to narrow the filter by.
+	Total    int          `json:"total"`
+	More     string       `json:"more,omitempty"`
+	Summary  *ListSummary `json:"summary,omitempty"`
+	Problems []string     `json:"problems,omitempty"`
 }
 
-// ListCompact lists entries compactly, with ask-only entries grouped.
-func (b *Broker) ListCompact(typ, service, query string) *ListResult {
+// ListSummary counts matching entries, so a caller can narrow a list that
+// was cut short.
+type ListSummary struct {
+	Backends map[string]int `json:"backends"`
+	Types    map[string]int `json:"types"`
+}
+
+// maxAskOnlyGroups bounds the ask-only groups in a limited list.
+const maxAskOnlyGroups = 10
+
+// maxProblems bounds the problems a list carries; check-config has them all.
+const maxProblems = 10
+
+// ListCompact lists entries compactly, with ask-only entries grouped. With
+// limit > 0 at most limit entries are returned, from offset.
+func (b *Broker) ListCompact(f Filter, limit, offset int) *ListResult {
 	res := &ListResult{Entries: []CompactEntry{}, Problems: b.Catalog.Problems}
+	if len(res.Problems) > maxProblems {
+		res.Problems = append(append([]string(nil), res.Problems[:maxProblems]...),
+			fmt.Sprintf("and %d more: run agent-secrets check-config", len(b.Catalog.Problems)-maxProblems))
+	}
 	groups := map[string][]string{}
 	var notes []string
-	for _, e := range b.List(typ, service, query) {
+	var all []*catalog.Entry
+	for _, e := range b.List(f) {
 		if e.AskOnly != "" {
 			if _, ok := groups[e.AskOnly]; !ok {
 				notes = append(notes, e.AskOnly)
 			}
 			id := e.ID
-			if e.Service != "" {
+			if e.Service != "" && !strings.Contains(e.ID, e.Service) {
 				id += " (" + e.Service + ")"
 			}
 			groups[e.AskOnly] = append(groups[e.AskOnly], id)
 			continue
 		}
-		res.Entries = append(res.Entries, compact(e.Entry))
+		all = append(all, e.Entry)
 	}
-	for _, note := range notes {
+	res.Total = len(all)
+	offset = max(0, min(offset, len(all)))
+	end := len(all)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	for _, e := range all[offset:end] {
+		res.Entries = append(res.Entries, compact(e))
+	}
+	if end < len(all) || offset > 0 {
+		sum := &ListSummary{Backends: map[string]int{}, Types: map[string]int{}}
+		for _, e := range all {
+			sum.Backends[e.Backend]++
+			sum.Types[e.Type]++
+		}
+		res.Summary = sum
+	}
+	if end < len(all) {
+		res.More = fmt.Sprintf("showing %d-%d of %d: narrow with query words, type, service or backend (see summary), or set offset %d for the next page", offset+1, end, len(all), end)
+	}
+	for i, note := range notes {
+		if limit > 0 && i == maxAskOnlyGroups {
+			n := 0
+			for _, rest := range notes[i:] {
+				n += len(groups[rest])
+			}
+			res.AskOnly = append(res.AskOnly, AskOnlyGroup{IDs: "others", Count: n,
+				Note: fmt.Sprintf("%d more groups of entries that can't be used here; narrow the filter to see them", len(notes)-i)})
+			break
+		}
 		ids := groups[note]
 		res.AskOnly = append(res.AskOnly, AskOnlyGroup{IDs: idPattern(ids), Count: len(ids), Note: note})
 	}
@@ -69,7 +124,7 @@ func compact(e *catalog.Entry) CompactEntry {
 	if desc == "" {
 		desc = e.Label
 	}
-	return CompactEntry{ID: e.ID, Type: e.Type, Service: e.Service, Description: desc, Broken: e.Broken, Note: e.Note}
+	return CompactEntry{ID: e.ID, Type: e.Type, Service: e.Service, Description: desc, Broken: e.Broken, Note: e.Note, AskOnly: e.AskOnly}
 }
 
 // idPattern summarises ids, each optionally followed by " (service)": up

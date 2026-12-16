@@ -61,6 +61,10 @@ type BackendConfig struct {
 	Kind string `yaml:"kind"`
 	// Collection is the Secret Service collection (libsecret).
 	Collection string `yaml:"collection"`
+	// Path is a files backend's directory; a leading ~/ is the home
+	// directory. Key and KeyPattern (shared with exec) name stored files
+	// and give found files attributes.
+	Path string `yaml:"path"`
 	// ValueAllowed lets get_secret_value return values from this backend.
 	ValueAllowed bool `yaml:"value_allowed"`
 	// Exec configures an exec backend.
@@ -187,6 +191,9 @@ type EntryConfig struct {
 	Backend      string              `yaml:"backend"`
 	Fields       map[string]FieldRef `yaml:"fields"`
 	ValueAllowed *bool               `yaml:"value_allowed"`
+	// AskOnly makes the entry listed but not usable here, with this note
+	// on what to do instead.
+	AskOnly string `yaml:"ask_only"`
 }
 
 // FieldRef locates one field of a hand-declared entry: either the backend
@@ -441,6 +448,15 @@ func (c *Config) Validate() error {
 	for name, b := range c.Backends {
 		switch b.Kind {
 		case "libsecret", "memory":
+		case "files":
+			if b.Path == "" {
+				return fmt.Errorf("backend %q: a files backend needs path", name)
+			}
+			if b.Exec.KeyPattern != "" {
+				if _, err := regexp.Compile(b.Exec.KeyPattern); err != nil {
+					return fmt.Errorf("backend %q: key_pattern: %w", name, err)
+				}
+			}
 		case "exec":
 			if err := b.Exec.validate(); err != nil {
 				return fmt.Errorf("backend %q: %w", name, err)

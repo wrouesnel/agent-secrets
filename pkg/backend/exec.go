@@ -75,13 +75,20 @@ func (e *Exec) Caps() Caps {
 // placeholderRe matches {name}; "${...}", a shell variable, is left alone.
 var placeholderRe = regexp.MustCompile(`\$?\{([A-Za-z0-9_.:-]+)\}`)
 
-// key returns ref's key: its "key" attribute, or the key template expanded.
-// It returns "" when neither applies.
+// key returns ref's key: its "key" attribute, or the key template
+// expanded. Without a template, a backend listing JSON gets a key made
+// from the attributes (see defaultKey), so a wrapper script can store any
+// item; others get "".
 func (e *Exec) key(ref Ref) (string, error) {
 	if k, ok := ref[AttrKey]; ok {
 		return k, checkKey(k)
 	}
 	if e.cfg.Key == "" {
+		if e.cfg.ListFormat == "json" && len(ref) > 0 {
+			if k, err := defaultKey(e.name, ref); err == nil {
+				return k, nil
+			}
+		}
 		return "", nil
 	}
 	var missing []string
@@ -339,7 +346,7 @@ func (e *Exec) exists(ctx context.Context, ref Ref) (bool, error) {
 		}
 		key, _ := e.key(ref)
 		for _, it := range items {
-			if (key != "" && it.Attrs[AttrKey] == key) || (e.cfg.ListFormat == "json" && sameAttrs(it.Attrs, ref)) {
+			if (key != "" && it.Attrs[AttrKey] == key) || (e.cfg.ListFormat == "json" && sameAttrs(withoutKey(it.Attrs), withoutKey(ref))) {
 				return true, nil
 			}
 		}
@@ -355,6 +362,14 @@ func (e *Exec) exists(ctx context.Context, ref Ref) (bool, error) {
 	default:
 		return false, err
 	}
+}
+
+// withoutKey is r without its key attribute, which a wrapper script may
+// add when listing.
+func withoutKey(r Ref) Ref {
+	out := r.Clone()
+	delete(out, AttrKey)
+	return out
 }
 
 func sameAttrs(a, b Ref) bool {
