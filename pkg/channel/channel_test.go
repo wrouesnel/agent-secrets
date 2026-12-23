@@ -162,3 +162,41 @@ func TestExecSend(t *testing.T) {
 		t.Errorf("failure detail %q", res.Detail)
 	}
 }
+
+func TestExecReturns(t *testing.T) {
+	run := func(returns, script string, fields []string) Result {
+		t.Helper()
+		e := &Exec{name: "e", cfg: config.ChannelConfig{Kind: "exec", Returns: returns,
+			Command: []string{"sh", "-c", script}}}
+		r := secretRequest()
+		r.Fields = fields
+		res, err := e.Send(context.Background(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	res := run("value", `printf 'sekrit\n'; echo oops >&2`, []string{"token*", "header"})
+	if res.Status != StatusStored || res.Values["token"].Reveal() != "sekrit" || len(res.Values) != 1 {
+		t.Errorf("value: %+v", res)
+	}
+	if res := run("value", `printf x`, []string{"password*", "username", "otp*"}); res.Status != StatusFailed ||
+		!strings.Contains(res.Detail, "returns: json") {
+		t.Errorf("several secret fields: %+v", res)
+	}
+	res = run("json", `printf '{"password":"p","username":"","otp":"1"}'`, nil)
+	if res.Status != StatusStored || len(res.Values) != 2 || res.Values["otp"].Reveal() != "1" {
+		t.Errorf("json: %+v", res)
+	}
+	// A failure never quotes the answer.
+	if res := run("json", `printf 'not-json-sekrit'`, nil); res.Status != StatusFailed || strings.Contains(res.Detail, "sekrit") {
+		t.Errorf("bad json: %+v", res)
+	}
+	if res := run("value", `printf sekrit; exit 3`, []string{"token*"}); res.Status != StatusDeclined || res.Values != nil {
+		t.Errorf("declined: %+v", res)
+	}
+	if res := run("value", `printf sekrit; echo broke >&2; exit 1`, []string{"token*"}); res.Status != StatusFailed ||
+		strings.Contains(res.Detail, "sekrit") || !strings.Contains(res.Detail, "broke") {
+		t.Errorf("failed: %+v", res)
+	}
+}

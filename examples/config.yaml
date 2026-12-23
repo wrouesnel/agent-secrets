@@ -80,6 +80,13 @@ channels:
     kind: exec
     stores: true
     command: [/usr/local/bin/prompt-secret, -w, "{label}", "{attrs...}"]
+  # Or print the answer and let agent-secrets store it in store.backend:
+  # returns: value (the type's one secret field) or json (an object of
+  # fields). "{fields...}" lists the fields to ask for, as NAME[?][:secret].
+  phone-prompt:
+    kind: exec
+    returns: json
+    command: [/usr/local/bin/ask-form, "{title}", "{fields...}"]
 
 request:
   channels: [secrets-agent]

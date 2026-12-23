@@ -245,7 +245,21 @@ and the more generic types it can stand in for.
     example to an agent that manages secrets;
   - `exec` runs a configured command, for example one that prompts a person
     on their phone or in a terminal, and reads the outcome from its exit
-    code.
+    code (0 done, 3 declined, 4 expired). The command either stores the
+    answer itself (`stores: true`) or prints it for agent-secrets to store
+    in `store.backend` (`returns: value` for the type's one secret field,
+    `returns: json` for an object of fields). The person who answered is
+    its reviewer, so a returned answer is stored at once, at the request's
+    attributes, and never reaches the agent. `{fields...}` expands to the
+    fields to ask for, as `NAME[?][:secret]`:
+
+    ```yaml
+    channels:
+      phone:
+        kind: exec
+        returns: json
+        command: [sh, -c, 't=$1; shift; for f; do set -- "$@" -f "$f"; shift; done; exec voodoo ask -k form -t 25m "$t" "$@"', sh, "{title}", "{fields...}"]
+    ```
 - **Store requests** are never written directly:
   1. The value is quarantined in the backend under separate attributes.
   2. A record of the request, without the value, waits for review. It shows

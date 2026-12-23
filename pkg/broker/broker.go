@@ -656,11 +656,24 @@ func (b *Broker) RequestSecret(ctx context.Context, req SecretRequest) (*triage.
 		Attributes: map[string]string{backend.AttrType: req.Type, backend.AttrService: req.Service, backend.AttrID: proposed},
 	}
 	for _, name := range def.FieldNames() {
-		if def.Fields[name].Secret {
+		f := def.Fields[name]
+		if f.Secret {
 			cr.Fields = append(cr.Fields, name+"*")
 		} else {
 			cr.Fields = append(cr.Fields, name)
 		}
+		required := !f.Optional && f.Default == ""
+		if !f.Secret && !required {
+			continue
+		}
+		spec := name
+		if !required {
+			spec += "?"
+		}
+		if f.Secret {
+			spec += ":secret"
+		}
+		cr.FormFields = append(cr.FormFields, spec)
 	}
 	rec := &triage.RequestRecord{Request: cr, Status: "pending", Created: time.Now().UTC()}
 	for _, name := range names {
@@ -668,6 +681,9 @@ func (b *Broker) RequestSecret(ctx context.Context, req SecretRequest) (*triage.
 		res, err := ch.Send(ctx, cr)
 		if err != nil {
 			res = channel.Result{Status: channel.StatusFailed, Channel: name, Detail: err.Error()}
+		}
+		if res.Values != nil {
+			res = b.storeReturned(ctx, req, proposed, res)
 		}
 		rec.Results = append(rec.Results, res)
 		if res.Status != channel.StatusFailed {
@@ -683,6 +699,33 @@ func (b *Broker) RequestSecret(ctx context.Context, req SecretRequest) (*triage.
 		b.refreshAfterChange(ctx)
 	}
 	return rec, nil
+}
+
+// storeReturned stores what a returning channel supplied, in store.backend at
+// the request's attributes. The person who answered is its reviewer, so it is
+// approved at once, by the channel; the usual checks (fields, no overwrite)
+// still apply.
+func (b *Broker) storeReturned(ctx context.Context, req SecretRequest, proposed string, res channel.Result) channel.Result {
+	defer res.Values.Wipe()
+	fail := func(err error) channel.Result {
+		return channel.Result{Status: channel.StatusFailed, Channel: res.Channel, Detail: "storing the answer: " + err.Error()}
+	}
+	rec, err := b.Triage.Submit(ctx, triage.StoreRequest{
+		Type: req.Type, Service: req.Service, Reason: req.Reason, Use: req.Use, ProposedID: proposed,
+		Values: res.Values, Requester: b.Session,
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if rec.Status == triage.StatusPending {
+		if _, err := b.Triage.Approve(ctx, rec.ID, "policy:channel:"+res.Channel, triage.ApproveOptions{}); err != nil {
+			if _, rerr := b.Triage.Reject(ctx, rec.ID, "policy:channel:"+res.Channel, "storing failed: "+err.Error()); rerr != nil {
+				logutil.FromCtx(ctx).Warn("Could not drop the quarantined answer", zap.String("id", rec.ID), zap.Error(rerr))
+			}
+			return fail(err)
+		}
+	}
+	return channel.Result{Status: channel.StatusStored, Channel: res.Channel, Detail: "stored as " + proposed}
 }
 
 // Status reports on a request (r-...) or a triage record (p-..., t-...).

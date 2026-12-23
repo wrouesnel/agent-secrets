@@ -216,6 +216,10 @@ type ChannelConfig struct {
 	Command []string `yaml:"command"`
 	// Stores says the exec command stores the secret itself.
 	Stores bool `yaml:"stores"`
+	// Returns says the exec command prints the secret on stdout for
+	// agent-secrets to store in store.backend: "value" (the type's one secret
+	// field) or "json" (an object of field names to values).
+	Returns string `yaml:"returns"`
 }
 
 // RequestConfig chooses channels for request_secret.
@@ -520,6 +524,14 @@ func (c *Config) Validate() error {
 		case "exec":
 			if len(ch.Command) == 0 {
 				return fmt.Errorf("channel %q: an exec channel needs a command", name)
+			}
+			switch ch.Returns {
+			case "", "value", "json":
+			default:
+				return fmt.Errorf("channel %q: returns is value or json, not %q", name, ch.Returns)
+			}
+			if ch.Returns != "" && ch.Stores {
+				return fmt.Errorf("channel %q: a channel either stores the secret itself or returns it, not both", name)
 			}
 		default:
 			return fmt.Errorf("channel %q: unknown kind %q", name, ch.Kind)

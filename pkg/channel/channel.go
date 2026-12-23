@@ -3,6 +3,7 @@
 package channel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/wrouesnel/agent-secrets/pkg/config"
 	"github.com/wrouesnel/agent-secrets/pkg/proc"
+	"github.com/wrouesnel/agent-secrets/pkg/secret"
 )
 
 // Kinds of request.
@@ -50,6 +52,10 @@ type Request struct {
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Fields lists the type's fields, marking secret ones with "*".
 	Fields []string `json:"fields,omitempty"`
+	// FormFields are the fields to ask a person for: every secret field and
+	// every required one, as NAME, then "?" if optional, then ":secret" if
+	// secret (the "{fields...}" template).
+	FormFields []string `json:"form_fields,omitempty"`
 	// Shapes summarise each pending value without revealing it.
 	Shapes map[string]string `json:"value_shapes,omitempty"`
 }
@@ -64,6 +70,9 @@ type Result struct {
 	How     string `json:"how,omitempty"`
 	Message string `json:"message,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+	// Values is what a returning exec channel supplied, for the caller to
+	// store and wipe. Never serialised.
+	Values secret.Fields `json:"-"`
 }
 
 // Channel sends a request.
@@ -227,6 +236,10 @@ func (e *Exec) Args(r Request) ([]string, error) {
 	}
 	var out []string
 	for _, a := range e.cfg.Command {
+		if a == "{fields...}" {
+			out = append(out, r.FormFields...)
+			continue
+		}
 		if a == "{attrs...}" {
 			keys := make([]string, 0, len(r.Attributes))
 			for k := range r.Attributes {
@@ -263,11 +276,26 @@ func (e *Exec) Send(ctx context.Context, r Request) (Result, error) {
 	cmd.Env = append(os.Environ(), "AGENT_SECRETS_REQUEST="+string(data))
 	output := &proc.TailBuffer{Limit: 4096}
 	cmd.Stdout, cmd.Stderr = output, output
+	returns := e.cfg.Returns != "" && r.Kind == KindSecret
+	answer := &limitBuffer{limit: returnLimit}
+	defer answer.wipe()
+	if returns {
+		// The answer is the secret: it goes nowhere but answer, and errors
+		// carry only stderr.
+		cmd.Stdout = answer
+	}
 	err = cmd.Run()
 	proc.Reap(cmd, true)
 	res := Result{Channel: e.name}
 	var exitErr *exec.ExitError
 	switch {
+	case err == nil && returns:
+		vals, perr := e.parseAnswer(r, answer)
+		if perr != nil {
+			res.Status, res.Detail = StatusFailed, perr.Error()
+			break
+		}
+		res.Status, res.Values = StatusStored, vals
 	case err == nil:
 		res.Status = StatusNotified
 		if r.Kind == KindSecret && e.cfg.Stores {
@@ -287,4 +315,83 @@ func (e *Exec) Send(ctx context.Context, r Request) (Result, error) {
 		res.Detail = fmt.Sprintf("%v: %s", err, msg)
 	}
 	return res, nil
+}
+
+// returnLimit bounds what a returning channel may print; a secret is small.
+const returnLimit = 1 << 20
+
+// parseAnswer turns a returning channel's stdout into field values: with
+// returns: value, the whole output (less one trailing newline) is the type's
+// one secret field; with returns: json, an object of field names to strings,
+// leaving out empty ones (an optional field left blank).
+func (e *Exec) parseAnswer(r Request, answer *limitBuffer) (secret.Fields, error) {
+	if answer.over {
+		return nil, fmt.Errorf("the answer was longer than %d bytes", returnLimit)
+	}
+	data := answer.buf.Bytes()
+	switch e.cfg.Returns {
+	case "value":
+		var secretFields []string
+		for _, f := range r.Fields {
+			if name, ok := strings.CutSuffix(f, "*"); ok {
+				secretFields = append(secretFields, name)
+			}
+		}
+		field := "value"
+		switch len(secretFields) {
+		case 0:
+		case 1:
+			field = secretFields[0]
+		default:
+			return nil, fmt.Errorf("type %s has several secret fields (%s); this channel needs returns: json", r.Type, strings.Join(secretFields, ", "))
+		}
+		data = bytes.TrimSuffix(bytes.TrimSuffix(data, []byte("\n")), []byte("\r"))
+		if len(data) == 0 {
+			return nil, errors.New("the answer was empty")
+		}
+		return secret.Fields{field: secret.New(bytes.Clone(data))}, nil
+	default:
+		var obj map[string]string
+		if err := json.Unmarshal(data, &obj); err != nil {
+			// The error could quote the answer; say only what was wrong.
+			return nil, errors.New("the answer wasn't a JSON object of field names to strings")
+		}
+		vals := secret.Fields{}
+		for k, v := range obj {
+			if v != "" {
+				vals[k] = secret.FromString(v)
+			}
+		}
+		if len(vals) == 0 {
+			return nil, errors.New("the answer was empty")
+		}
+		return vals, nil
+	}
+}
+
+// limitBuffer keeps up to limit bytes and notes whether more came.
+type limitBuffer struct {
+	buf   bytes.Buffer
+	limit int
+	over  bool
+}
+
+func (l *limitBuffer) Write(p []byte) (int, error) {
+	if room := l.limit - l.buf.Len(); len(p) > room {
+		l.over = true
+		if room > 0 {
+			l.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	return l.buf.Write(p)
+}
+
+// wipe zeroes what was kept.
+func (l *limitBuffer) wipe() {
+	b := l.buf.Bytes()
+	for i := range b {
+		b[i] = 0
+	}
+	l.buf.Reset()
 }

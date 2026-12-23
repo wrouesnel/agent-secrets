@@ -438,6 +438,17 @@ type Channel interface {
   otherwise `notified`), 3 declined, 4 expired or cancelled, anything else
   failed. It's given 30 minutes. A typical command is a phone-prompt or
   tmux-prompt script that stores the answer itself.
+  - With `returns`, the command prints the answer instead, and agent-secrets
+    stores it in `store.backend`: `value` takes the whole output (less one
+    trailing newline) as the type's one secret field, and `json` an object
+    of field names to strings, empty ones left out. stdout goes only to a
+    1 MiB buffer that is wiped afterwards; errors carry stderr. The answer
+    goes through triage's submit and approve, with the channel as reviewer
+    (`policy:channel:NAME`), so field checks and no-overwrite apply. A bad
+    or empty answer fails that channel, and the next is tried.
+  - `{fields...}`, as a whole argument, expands to the fields to ask for:
+    every secret field and every required one, each as `NAME`, then `?` if
+    optional, then `:secret` if secret (voodoo's form field syntax).
 - **`delegate`**: returns a ready-made handoff message, a recipient (`to`: a
   named agent, such as a secret-manager session, or "the user") and how to
   reach it (`how`) for the *calling agent* to send. This keeps the server
@@ -706,16 +717,14 @@ Built and tested:
   at runtime and stored in the backend;
 - the libsecret, memory and generic exec backends;
 - the env, file, stdin, git-credential and value recipes;
-- the delegate and exec channels;
+- the delegate and exec channels, including exec channels that return the
+  answer for the server to store;
 - store triage, with quarantine, review material, verify, no self-approval,
   no overwrite without `--overwrite`, and expiry;
 - the audit log, every MCP tool, and the CLI.
 
 Not built yet:
 - URL-mode elicitation;
-- a channel that hands a supplied value back for the server to store (exec
-  channels store it themselves; delegate channels have someone else store
-  it);
 - input validation in channels, such as a regex the supplied value must
   match;
 - the `env`/`file` backends and native backends beyond libsecret;
