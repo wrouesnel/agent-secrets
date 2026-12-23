@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -454,6 +455,7 @@ func (f *Files) Delete(_ context.Context, ref Ref) error {
 	if err := f.dir.Join(key).Remove(); err != nil {
 		return fmt.Errorf("backend %s: %w", f.name, err)
 	}
+	f.removeEmptyParents(key)
 	idx, err := f.readIndex()
 	if err != nil {
 		return err
@@ -468,5 +470,17 @@ func (f *Files) Delete(_ context.Context, ref Ref) error {
 func wipeBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
+	}
+}
+
+// removeEmptyParents removes the directories above a deleted key that are
+// now empty, such as a quarantined request's, up to the store's own
+// directory.
+func (f *Files) removeEmptyParents(key string) {
+	for dir := path.Dir(key); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		p := f.dir.Join(dir)
+		if entries, err := p.ReadDir(); err != nil || len(entries) > 0 || p.Remove() != nil {
+			return
+		}
 	}
 }

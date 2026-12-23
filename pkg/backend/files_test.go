@@ -89,6 +89,20 @@ func TestFilesStoreRoundTrip(t *testing.T) {
 	if _, err := f.Get(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Errorf("after delete: %v", err)
 	}
+	// Directories emptied by a delete go too; ones still holding items stay.
+	pending := Ref{AttrKind: KindPending, AttrPending: "p-1", AttrField: "token"}
+	if err := f.Store(ctx, pending, "", secret.FromString("q"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Delete(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := afero.DirExists(fsys, "/secrets/.agent-secrets/pending/p-1"); ok {
+		t.Error("empty pending directory left behind")
+	}
+	if ok, _ := afero.Exists(fsys, "/secrets/example/api-2"); !ok {
+		t.Error("a delete removed another item")
+	}
 }
 
 func TestFilesKeyTemplateAndTypes(t *testing.T) {
